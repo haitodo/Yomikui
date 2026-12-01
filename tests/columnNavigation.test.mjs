@@ -673,3 +673,40 @@ test('account reporting ignores timeline churn and follows replaced banners and 
   window.emit('pageshow');
   assert.equal(observed.size, 0);
 });
+
+test('account verification requires the parent, native navigation and the requested column content', () => {
+  const { api } = setup();
+  const { document } = parseHTML(`<html><body>
+    <article><a href="/target" aria-label="プロフィール画像">Target in the feed</a></article>
+  </body></html>`);
+  const window = new Events();
+  const reports = [];
+  window.parent = { postMessage: (data, origin) => reports.push({ data, origin }) };
+  const dispose = api.installAccountReporter(document, window);
+  window.emit('yomikui-frame-column-visibility', { detail: { visible: false } });
+  reports.length = 0;
+  const request = (origin, source = window.parent, requireContent = false) => window.emit('message', {
+    source, origin, data: { type: 'yomikui-request-account-info', requestId: 'switch-check', requireContent },
+  });
+
+  request('https://x.com');
+  assert.equal(reports.length, 0);
+  document.body.insertAdjacentHTML('afterbegin', `<header role="banner">
+    <button data-testid="SideNav_AccountSwitcher_Button">
+      <div data-testid="UserAvatar-Container-current"><img alt="Current"></div>
+      <span>Display name with @target</span><span>@current</span>
+    </button></header>`);
+  request('https://unrelated.test');
+  request('https://x.com', {});
+  request('https://x.com', window.parent, true);
+  assert.equal(reports.length, 0);
+
+  document.body.append(document.createElement('main'));
+  request('https://x.com', window.parent, true);
+  assert.equal(reports.length, 1);
+  assert.equal(reports[0].origin, 'https://x.com');
+  assert.equal(reports[0].data.type, 'yomikui-account-info-response');
+  assert.equal(reports[0].data.requestId, 'switch-check');
+  assert.equal(reports[0].data.account.screenName, 'current');
+  dispose();
+});

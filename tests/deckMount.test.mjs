@@ -569,7 +569,7 @@ test('sidebar renders dedicated account button and shows current account preview
   assert.match(deck, /rd-sidebar-account-btn/);
 
   // Checks that clicking account button calls onSwitchAccount
-  assert.match(deck, /onClick:\(\)=>\{at\|\|t\?\.\(\)\}/);
+  assert.match(deck, /onClick:ue=>\{at\|\|t\?\.\(ue.currentTarget\)\}/);
 
   // Avatar rendering with ring-primary and fallback to user icon
   assert.match(deck, /src:ac\.avatarUrl/);
@@ -578,45 +578,130 @@ test('sidebar renders dedicated account button and shows current account preview
   // Settings modal displays current account preview
   assert.match(deck, /ac\?\.screenName&&\(0,ee\.jsxs\)\("div",\{className:"flex items-center gap-2\.5 rounded-lg border border-border\/60/);
 
-  // Account storage clearance on switch selected
-  assert.match(deck, /globalThis\.YomikuiColumnNavigation\?\.clearStoredAccount\?\.\(\)/);
+  // The dashboard publishes the new profile after the synchronized reload.
+  assert.match(deck, /onCommit: account => \{\s*setCurrentAccount\(account\)/);
+  assert.match(deck, /externalReloadEpoch:L0e\(ue\)\?lt\+":"\+accountReloadEpoch:lt/);
 
   // CSS rule for account button hover exists
   assert.match(deck, /#yomikui-root \.rd-sidebar-account-btn:hover\s*\{/);
 });
 
-test('the account menu uses a native frame when only history is on screen', () => {
-  const deck = readFileSync('contentDeck.js', 'utf8');
-  const source = deck.replaceAll('\r\n', '\n');
-  const callbackStart = source.indexOf('Oi=(0,Ke.useCallback)(()=>{\n  const nativeColumns');
-  assert.ok(callbackStart >= 0);
-  const end = source.indexOf(',Hr=', callbackStart);
-  const arrived = source.indexOf('if (ae.data?.type === "yomikui-current-account-info"');
-  const handle = source.slice(arrived, source.indexOf('if(ae.data?.type==="yomikui-account-switch-selected"', arrived));
-  const menus = [], scrolled = [];
-  const frame = { postMessage: message => menus.push(message.type) };
-  const history = { postMessage: () => assert.fail('history has no native account menu') };
+const accountDeck = readFileSync('contentDeck.js', 'utf8');
+const accountFrameEligibility = accountDeck.slice(accountDeck.indexOf('function pY(e)'), accountDeck.indexOf('var T0e='));
+
+test('the sidebar enables account switching when a native X column follows the history column', () => {
+  const start = accountDeck.indexOf('Qe=(0,ln.useMemo)', accountDeck.indexOf('PW=('));
+  const end = accountDeck.indexOf(',[sleepEnabled,setSleepEnabled]', start);
+  const gate = new vm.Script(`${accountFrameEligibility} var ${accountDeck.slice(start, end)};`);
+  const history = { type: 'timeline' };
+  for (const [columns, disabled, reason] of [
+    [[history, { type: 'home' }], false, null],
+    [[history], true, 'not_iframe'],
+    [[], true, 'no_columns'],
+  ]) {
+    const context = { ln: { useMemo: fn => fn() }, Cp: () => false, c: columns };
+    gate.runInNewContext(context);
+    assert.equal(context.at, disabled);
+    assert.equal(context.Qe, reason);
+  }
+});
+
+function setupAccountMenu(columns, visible, frames) {
+  const callback = accountDeck.indexOf('Oi=(0,Ke.useCallback)(accountButton=>{');
+  const callbackEnd = accountDeck.indexOf(',Hr=', callback);
+  const arrived = accountDeck.indexOf('const accountMessage = ae.data;');
+  const arrivedEnd = accountDeck.indexOf('if(ae.data?.type==="yomikui-autoplay-applied"', arrived);
+  const dismiss = accountDeck.indexOf('function dismissAccountPicker(');
+  const dismissEnd = accountDeck.indexOf('function selectAccount(', dismiss);
+  const clock = new Clock();
+  let picker = null;
+  let pinned = null;
+  let nextRequest = 0;
   const context = vm.createContext({
-    Ke: { useCallback: fn => fn }, t: [{ id: 'feed', type: 'home' }, { id: 'saved', type: 'timeline' }],
-    Pe: { current: { feed: false, saved: true } }, _e: { current: new Map([['saved', history]]) },
-    pY: type => type === 'home', pendingAccountMenu: { current: null }, CSS: { escape: id => id },
-    document: { querySelector: selector => ({ scrollIntoView: () => scrolled.push(selector) }) },
+    ...clock.globals(),
+    Ke: { useCallback: fn => fn }, Ut: { getState: () => ({ columns }) }, t: columns,
+    Cp: () => false, Pe: { current: visible }, _e: { current: frames }, fe: { current: new Map() },
+    pendingAccountMenu: { current: null }, accountSwitchState: null,
+    setAccountPicker: value => { picker = typeof value === 'function' ? value(picker) : value; },
+    setAccountMenuColumn: value => { pinned = value; },
+    document: { querySelector: () => null },
+    accountColumnInfo: () => ({ origin: 'https://x.com', requiresIdentity: true }),
+    crypto: { randomUUID: () => `request-${++nextRequest}` },
   });
-  vm.runInContext('var ' + source.slice(callbackStart, end), context);
-  context.Oi();
-  assert.deepEqual(scrolled, ['[data-column-id="feed"]']);
-  assert.equal(context.pendingAccountMenu.current.id, 'feed');
-  context.ae = { source: history, data: { type: 'yomikui-current-account-info' }, origin: 'https://x.com' };
-  vm.runInContext(handle, context);
-  assert.equal(menus.length, 0);
-  context._e.current.set('feed', frame);
-  context.Pe.current.feed = true;
-  context.ae.source = frame;
-  vm.runInContext(handle, context);
-  vm.runInContext(handle, context);
-  assert.deepEqual(menus, ['yomikui-open-account-switcher']);
-  context.Oi();
-  assert.equal(menus.length, 2);
+  vm.runInContext(`${accountFrameEligibility} ${accountDeck.slice(dismiss, dismissEnd)} var ${accountDeck.slice(callback, callbackEnd)};`, context);
+  const acknowledge = (source, requestId, type = 'yomikui-account-switcher-accounts', accounts = []) => {
+    context.ae = { source, data: { type, requestId, accounts } };
+    vm.runInContext(`(() => { ${accountDeck.slice(arrived, arrivedEnd)} })()`, context);
+  };
+  return { click: context.Oi, acknowledge, clock, get picker() { return picker; }, get pinned() { return pinned; } };
+}
+
+test('the account menu waits for a native X column to mount when only history is on screen', async () => {
+  const history = { postMessage: () => assert.fail('history has no native account menu') };
+  const messages = [];
+  const feed = { postMessage: message => messages.push(message) };
+  const frames = new Map([['saved', history]]);
+  const columns = [{ id: 'saved', type: 'timeline' }, { id: 'feed', type: 'home' }];
+  const menu = setupAccountMenu(columns, { saved: true }, frames);
+  const { click, acknowledge, clock } = menu;
+
+  click();
+  assert.equal(menu.pinned, 'feed');
+  assert.equal(menu.picker.loading, true);
+  assert.equal(messages.length, 0);
+  frames.set('feed', feed);
+  await clock.advance(250);
+  assert.equal(messages[0].type, 'yomikui-open-account-switcher');
+  assert.equal(messages[0].mode, 'list');
+
+  acknowledge(history, messages[0].requestId);
+  await clock.advance(250);
+  assert.equal(messages[1].requestId, messages[0].requestId);
+  acknowledge(feed, messages[0].requestId, undefined, [{ screenName: 'reader' }]);
+  await clock.advance(1000);
+  assert.equal(messages.length, 2);
+  assert.equal(menu.picker.accounts[0].screenName, 'reader');
+});
+
+test('the account menu retries while the mounted X frame is loading', async () => {
+  const messages = [];
+  let ready = false;
+  const feed = { postMessage: message => { if (ready) messages.push(message); } };
+  const columns = [{ id: 'feed', type: 'home' }];
+  const { click, acknowledge, clock } = setupAccountMenu(columns, { feed: true }, new Map([['feed', feed]]));
+
+  click();
+  assert.equal(messages.length, 0);
+  ready = true;
+  await clock.advance(250);
+  assert.deepEqual(messages.map(message => message.type), ['yomikui-open-account-switcher']);
+  acknowledge(feed, messages[0].requestId);
+  await clock.advance(1000);
+  assert.equal(messages.length, 1);
+});
+
+test('the sidebar closes the original account popup even after another column comes into view', () => {
+  const homeMessages = [];
+  const searchMessages = [];
+  const home = { postMessage: message => homeMessages.push(message) };
+  const search = { postMessage: message => searchMessages.push(message) };
+  const columns = [{ id: 'home', type: 'home' }, { id: 'search', type: 'search' }];
+  const visible = { home: true, search: false };
+  const { click, acknowledge } = setupAccountMenu(columns, visible, new Map([['home', home], ['search', search]]));
+
+  click();
+  acknowledge(home, homeMessages[0].requestId);
+  Object.assign(visible, { home: false, search: true });
+  click();
+  assert.equal(homeMessages[1].type, 'yomikui-close-account-switcher');
+  assert.equal(homeMessages[1].requestId, homeMessages[0].requestId);
+  assert.equal(searchMessages.length, 0);
+
+  click();
+  acknowledge(search, searchMessages[0].requestId);
+  acknowledge(search, searchMessages[0].requestId, 'yomikui-account-switcher-closed');
+  click();
+  assert.equal(searchMessages[1].type, 'yomikui-open-account-switcher');
 });
 
 

@@ -322,7 +322,7 @@
   /**
    * DOM から現在ログイン中の X アカウント情報を抽出する
    */
-  function extractAccountInfo(doc = (typeof document !== "undefined" ? document : null)) {
+  function extractAccountInfo(doc = (typeof document !== "undefined" ? document : null), { nativeOnly = false } = {}) {
     if (!doc) return null;
 
     let avatarUrl = null;
@@ -330,9 +330,9 @@
     let screenName = null;
 
     // 1. [data-testid="SideNav_AccountSwitcher_Button"] またはアカウントメニューボタン
-    const switcherBtn = doc.querySelector?.(
-      '[data-testid="SideNav_AccountSwitcher_Button"], button[aria-label*="Account"], button[aria-label*="アカウント"]'
-    );
+    const nativeSwitcher = '[data-testid="SideNav_AccountSwitcher_Button"]';
+    const switcherBtn = doc.querySelector?.(nativeOnly ? nativeSwitcher :
+      `${nativeSwitcher}, button[aria-label*="Account"], button[aria-label*="アカウント"]`);
 
     if (switcherBtn) {
       const img = switcherBtn.querySelector?.('img[src*="profile_images"], img');
@@ -345,10 +345,13 @@
       }
 
       const text = switcherBtn.innerText || switcherBtn.textContent || "";
-      const handleMatch = text.match(/@([A-Za-z0-9_]{1,15})/);
-      if (handleMatch) {
-        screenName = handleMatch[1];
-      }
+      const avatarHandle = switcherBtn.querySelector?.('[data-testid^="UserAvatar-Container-"]')
+        ?.getAttribute("data-testid").slice("UserAvatar-Container-".length);
+      const handleLine = Array.from(switcherBtn.querySelectorAll?.('[dir="ltr"]') ?? [], element => element.textContent.trim())
+        .findLast(line => /^@[A-Za-z0-9_]{1,15}$/.test(line));
+      if (avatarHandle && /^[A-Za-z0-9_]{1,15}$/.test(avatarHandle)) screenName = avatarHandle;
+      else if (handleLine) screenName = handleLine.slice(1);
+      else screenName = text.match(/@([A-Za-z0-9_]{1,15})\b/)?.[1];
 
       if (!name) {
         const lines = text.split("\n").map(l => l.trim()).filter(Boolean);
@@ -363,9 +366,9 @@
 
     // 2. フォールバック: AppTabBar_Profile_Link
     if (!screenName) {
-      const profileLink = doc.querySelector?.(
-        'a[data-testid="AppTabBar_Profile_Link"], a[href^="/"][aria-label*="Profile"], a[href^="/"][aria-label*="プロフィール"]'
-      );
+      const nativeProfile = 'a[data-testid="AppTabBar_Profile_Link"]';
+      const profileLink = doc.querySelector?.(nativeOnly ? nativeProfile :
+        `${nativeProfile}, a[href^="/"][aria-label*="Profile"], a[href^="/"][aria-label*="プロフィール"]`);
       if (profileLink) {
         const href = profileLink.getAttribute?.("href") || "";
         const match = href.match(/^\/([A-Za-z0-9_]{1,15})(?:\/|$)/);
@@ -459,9 +462,15 @@
     }
 
     const handleMessage = (event) => {
-      if (event?.data?.type === "yomikui-request-account-info") {
-        reportIfChanged();
-      }
+      if (event?.data?.type !== "yomikui-request-account-info") return;
+      const { requestId } = event.data;
+      if (typeof requestId !== "string" || !requestId ||
+          event.source !== frameWin.parent || !HOST_ORIGIN_RE.test(event.origin)) return;
+      if (event.data.requireContent && !frameDoc.querySelector('main, [data-testid="primaryColumn"]')) return;
+      const account = extractAccountInfo(frameDoc, { nativeOnly: true });
+      if (account?.screenName) frameWin.parent.postMessage({
+        type: "yomikui-account-info-response", requestId, account,
+      }, event.origin);
     };
     const sync = () => active() ? reportIfChanged() : stopWatching();
     const onColumnVisibility = event => { columnVisible = event.detail?.visible !== false; sync(); };
@@ -511,11 +520,11 @@
     } catch {}
   }
 
-  function installAccountReceiver(rootWin = (typeof window !== "undefined" ? window : null), onAccountChange) {
+  function installAccountReceiver(rootWin = (typeof window !== "undefined" ? window : null), onAccountChange, accepts = () => true) {
     if (!rootWin) return () => {};
 
     const handleMessage = (event) => {
-      if (event?.data?.type === "yomikui-current-account-info" && event.data.account) {
+      if (event?.data?.type === "yomikui-current-account-info" && event.data.account && accepts(event)) {
         const account = event.data.account;
         saveStoredAccount(account);
         onAccountChange?.(account);

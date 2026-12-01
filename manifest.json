@@ -76,6 +76,8 @@
         "homeRefresh.js",
         "mediaPip.js",
         "searchFilters.js",
+        "accountSelector.js",
+        "accountTransition.js",
         "contentDeck.js"
       ],
       "run_at": "document_idle"

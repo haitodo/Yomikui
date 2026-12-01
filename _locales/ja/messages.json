@@ -900,7 +900,7 @@
     "message": "アカウントを切り替えるには、少なくとも1つのカラムを追加してください。"
   },
   "sidebar_switch_account_hint_not_iframe": {
-    "message": "アカウントを切り替えるには、最初のカラムがX/Twitterカラム（タイムライン履歴ではない）である必要があります。"
+    "message": "アカウントを切り替えるには、X/Twitterカラムを1つ以上追加してください。"
   },
   "sidebar_timeline_history": {
     "message": "タイムライン履歴"

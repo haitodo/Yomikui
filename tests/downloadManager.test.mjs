@@ -617,7 +617,7 @@ test('the dashboard viewer saves the selected photo with its original attachment
 
   const handleOpen = deckSection(
     'if((c||ae.data?.force||mediaPip.isOpen())&&ae.data?.type==="yomikui-open-media"',
-    'if(ae.data?.type==="yomikui-account-switch-selected"',
+    'const accountMessage = ae.data;',
   );
   const receive = vm.runInContext(`(ae, me) => {
     const c = true, zt = {}, xt = {};
