@@ -397,8 +397,8 @@ test('native download clicks use timeline or DOM dates and keep quoted media on 
   const { context, api, manager } = env;
   const requested = [];
   api.downloads.download = async options => { requested.push(options.filename); return requested.length; };
-  evaluate(context, 'tweetActions.js');
-  evaluate(context, 'mediaViewerDownload.js');
+  context.location = context.window.location = new URL('/home', 'https://x.com');
+  for (const file of ['tweetActions.js', 'mediaPipFrame.js', 'mediaViewerDownload.js', 'nativeTweetMedia.js']) evaluate(context, file);
   context.crypto = { randomUUID: () => 'batch' };
   context.window.parent.postMessage = ({ media, batchId }) => manager.start(media, batchId);
 
@@ -410,10 +410,8 @@ test('native download clicks use timeline or DOM dates and keep quoted media on 
     return frame.slice(start, end);
   };
   vm.runInContext([
-    section('function Yd(e){', 'function PD(e){'),
-    section('function hX(e){', 'var Ri="yomikui-download-btn"'),
     section('var Ri="yomikui-download-btn"', 'function AX(e,t){'),
-    'globalThis.cacheTimelinePost = result => kH(wH(result)); globalThis.clickDownload = EX;',
+    'globalThis.Qb = globalThis.YomikuiNativeTweetMedia.getCachedMedia; globalThis.clickDownload = EX;',
     'globalThis.Tr = url => url; globalThis.Le = () => "https://x.com";',
   ].join('\n'), context);
 
@@ -439,7 +437,7 @@ test('native download clicks use timeline or DOM dates and keep quoted media on 
   const click = () => context.clickDownload({ target: button, stopPropagation() {}, preventDefault() {} });
   click();
   await env.clock.advance(1500);
-  context.cacheTimelinePost(result);
+  context.YomikuiNativeTweetMedia.captureResponse({ data: { tweetResult: { result } } });
   click();
   await settle();
   assert.deepEqual(requested, [
@@ -459,11 +457,12 @@ function mediaViewerTest({ pathname, topLevel }) {
   const { document, Event } = parseHTML('<html><head></head><body></body></html>');
   window.navigation = new Events();
   if (topLevel) window.top = window;
+  window.location = new URL(pathname, 'https://x.com');
   const downloads = [];
   api.downloads.download = async options => { downloads.push(options); return downloads.length; };
   Object.assign(context, {
     document,
-    location: { pathname },
+    location: window.location,
     chrome: {
       i18n: { getMessage: () => 'メディアを保存' },
       runtime: { sendMessage: async message => {
@@ -474,7 +473,7 @@ function mediaViewerTest({ pathname, topLevel }) {
     },
     crypto: { randomUUID: () => 'viewer-batch' },
   });
-  for (const file of ['tweetActions.js', 'mediaPipFrame.js', 'mediaViewerDownload.js']) evaluate(context, file);
+  for (const file of ['tweetActions.js', 'mediaPipFrame.js', 'mediaViewerDownload.js', 'nativeTweetMedia.js']) evaluate(context, file);
 
   function click(button) {
     const event = new Event('click', { bubbles: true });
@@ -493,8 +492,11 @@ function mediaViewerTest({ pathname, topLevel }) {
 test('a direct X photo URL saves the open image at original size and follows the selected slide', async () => {
   const env = mediaViewerTest({ pathname: viewerPost + '/photo/1', topLevel: true });
   const { document, downloads } = env;
-  const observer = env.observers[0];
-  assert.equal(observer.target, document);
+  const observer = env.observers.find(candidate => {
+    const attributes = candidate.options?.attributeFilter;
+    return attributes?.includes('srcset') && !attributes.includes('href');
+  });
+  assert.ok(observer?.target === document);
   const date = new Date(2026, 10, 14, 12).toISOString();
   document.body.innerHTML = `
     <div id="react-root">
@@ -511,7 +513,7 @@ test('a direct X photo URL saves the open image at original size and follows the
       </div>
     </div>`;
   observer.emit([]);
-  assert.equal(observer.target, document.getElementById('react-root'));
+  assert.ok(observer.target === document.getElementById('react-root'));
   const button = document.querySelector('#viewer > ' + viewerButton);
   assert.equal(button.getAttribute('aria-label'), 'メディアを保存');
   assert.equal(button.type, 'button');

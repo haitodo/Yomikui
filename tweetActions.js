@@ -8,6 +8,7 @@
   const SLOT = 'data-yomikui-tweet-action';
   const COUNT = 'data-yomikui-action-count';
   const STYLE_ID = 'yomikui-tweet-action-styles';
+  const QUOTE_CARD = '[data-testid="quoteTweet"], [data-testid="tweetQuote"], div[role="link"]';
   const SETTINGS = Object.freeze([
     { key: 'showQuoteList', label: 'column_settings_show_quote_list', description: 'column_settings_show_quote_list_desc', defaultValue: true },
     { key: 'showRetweetList', label: 'column_settings_show_retweet_list', description: 'column_settings_show_retweet_list_desc', defaultValue: true },
@@ -55,7 +56,7 @@
 
   // Reuse the JSON already decoded by the media response consumer. This also
   // finds text-only tweets, quoted tweets and the originals inside reposts.
-  function captureResponse(response) {
+  function captureResponse(response, captureMedia) {
     const stack = [response];
     const seen = new WeakSet();
     const changed = new Set();
@@ -66,6 +67,7 @@
       const legacy = node.legacy ?? node;
       const id = legacy.id_str ?? node.rest_id;
       if (typeof id === 'string' && INTEGER_RE.test(id)) {
+        if (node.legacy && captureMedia?.(node, legacy, id)) changed.add(id);
         const quoteCount = readCount(legacy.quote_count);
         const repostCount = readCount(legacy.retweet_count);
         if (quoteCount !== null || repostCount !== null) {
@@ -202,14 +204,22 @@
     return rules.join('\n');
   }
 
+  function isInsideQuote(tweet, element) {
+    const quote = element.closest(QUOTE_CARD);
+    return quote && tweet.contains(quote);
+  }
+
+  function getActionGroup(tweet) {
+    for (const reply of tweet.querySelectorAll('[data-testid="reply"]')) {
+      const group = reply.closest('[role="group"]');
+      if (group?.closest(TWEET) === tweet && !isInsideQuote(tweet, group)) return group;
+    }
+    return null;
+  }
+
   function resolveTweetStatusPath(tweet, actionGroup) {
     if (!tweet || typeof tweet.querySelector !== 'function') return null;
-    let group = actionGroup;
-    if (group === undefined) {
-      const reply = tweet.querySelector('[data-testid="reply"]');
-      const candidate = reply?.closest('[role="group"]');
-      group = candidate?.closest(TWEET) === tweet ? candidate : null;
-    }
+    const group = actionGroup === undefined ? getActionGroup(tweet) : actionGroup;
     // The first status link in a tweet can belong to quoted media. Prefer
     // the action row's analytics URL, then the main author's timestamp.
     let path = group ? getStatusPath(group.querySelector('a[href*="/analytics"]')?.getAttribute('href')) : null;
@@ -218,7 +228,7 @@
     const statusLinks = tweet.querySelectorAll('a[href*="/status/"]');
     for (const link of statusLinks) {
       if (!link.closest('[data-testid="User-Name"]') || !link.querySelector('time')) continue;
-      if (link.closest('[role="link"], [data-testid="quoteTweet"], [data-testid="tweetQuote"]')) continue;
+      if (isInsideQuote(tweet, link)) continue;
       path = getStatusPath(link.getAttribute('href'));
       if (path) return path;
     }
@@ -227,7 +237,9 @@
     // (outside User-Name), and analytics links sit next to the date.
     const pagePath = getStatusPath(window.location?.pathname) || getStatusPath(window.location?.href);
     const pageId = pagePath?.match(STATUS_ID_RE)?.[1];
-    if (pageId && tweet.querySelector(`a[href*="/status/${pageId}"]`)) {
+    if (pageId && [...statusLinks].some(link =>
+      !link.closest(`[${SLOT}]`) && !isInsideQuote(tweet, link) && getStatusPath(link.getAttribute('href'))?.endsWith(`/status/${pageId}`)
+    )) {
       return pagePath;
     }
     path = getStatusPath(tweet.querySelector('a[href*="/analytics"]')?.getAttribute('href'));
@@ -235,7 +247,7 @@
 
     for (const link of statusLinks) {
       if (!link.querySelector('time')) continue;
-      if (link.closest('[role="link"], [data-testid="quoteTweet"], [data-testid="tweetQuote"]')) continue;
+      if (isInsideQuote(tweet, link)) continue;
       path = getStatusPath(link.getAttribute('href'));
       if (path) return path;
     }
@@ -243,7 +255,9 @@
   }
 
   class NativeActionsController {
-    constructor() {
+    constructor({ decorateMedia, useFrameHash = true } = {}) {
+      this.decorateMedia = decorateMedia;
+      this.useFrameHash = useFrameHash;
       this.settings = normalizeSettings();
       this.columnVisible = true;
       this.suspended = false;
@@ -253,7 +267,10 @@
       this.timer = null;
       this.syncVisibility = () => this.sync();
       document.addEventListener('visibilitychange', this.syncVisibility);
-      document.addEventListener('DOMContentLoaded', this.syncVisibility, { once: true });
+      document.addEventListener('DOMContentLoaded', () => {
+        this.updateStyles();
+        this.sync();
+      }, { once: true });
       window.addEventListener('yomikui-frame-column-visibility', event => {
         this.columnVisible = event.detail.visible;
         this.sync();
@@ -274,6 +291,17 @@
       const previous = this.settings;
       this.settings = normalizeSettings(value.isLiveFeedColumn ? { hideViews: false, hideShare: false } : value);
       const listsChanged = LISTS.some(({ key }) => this.settings[key] !== previous[key]);
+      this.updateStyles();
+      if (listsChanged) {
+        for (const slot of document.querySelectorAll(`[${SLOT}]`)) {
+          const list = LISTS.find(item => item.kind === slot.getAttribute(SLOT));
+          if (!list || !this.settings[list.key]) slot.remove();
+        }
+      }
+      this.sync(listsChanged);
+    }
+
+    updateStyles() {
       const css = getNativeCss(this.settings);
       let style = document.getElementById(STYLE_ID);
       if (css) {
@@ -286,17 +314,10 @@
       } else {
         style?.remove();
       }
-      if (listsChanged) {
-        for (const slot of document.querySelectorAll(`[${SLOT}]`)) {
-          const list = LISTS.find(item => item.kind === slot.getAttribute(SLOT));
-          if (!list || !this.settings[list.key]) slot.remove();
-        }
-      }
-      this.sync(listsChanged);
     }
 
     sync(rescan = false) {
-      const enabled = this.settings.showQuoteList || this.settings.showRetweetList;
+      const enabled = this.decorateMedia || this.settings.showQuoteList || this.settings.showRetweetList;
       if (!enabled || document.hidden || !this.columnVisible || this.suspended) {
         this.observer?.disconnect();
         this.observer = null;
@@ -314,7 +335,8 @@
         this.collectMutations(records);
         this.scheduleFlush();
       });
-      this.observer.observe(document, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['href'] });
+      const attributeFilter = this.decorateMedia ? ['href', 'data-testid', 'src', 'srcset', 'poster'] : ['href'];
+      this.observer.observe(document, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter });
     }
 
     collectMutations(records) {
@@ -361,14 +383,13 @@
     }
 
     process(tweet) {
-      const reply = tweet.querySelector('[data-testid="reply"]');
-      const group = reply?.closest('[role="group"]');
-      if (!group || group.closest(TWEET) !== tweet) return;
-      const path = resolveTweetStatusPath(tweet, group);
+      const group = getActionGroup(tweet);
+      const path = group && resolveTweetStatusPath(tweet, group);
+      this.decorateMedia?.(tweet, group, path);
       const id = path?.match(STATUS_ID_RE)?.[1];
       const counts = getCounts(id);
       for (const list of LISTS) {
-        const slots = [...tweet.querySelectorAll(`[${SLOT}="${list.kind}"]`)];
+        const slots = [...tweet.querySelectorAll(`[${SLOT}="${list.kind}"]`)].filter(slot => slot.closest(TWEET) === tweet);
         let slot = slots.shift();
         for (const duplicate of slots) duplicate.remove();
         if (!this.settings[list.key] || !path) { slot?.remove(); continue; }
@@ -385,7 +406,8 @@
           group.appendChild(slot);
         }
         const link = slot.querySelector('a');
-        const href = `https://x.com${getListPath(path, list.kind)}${window.location.hash}`;
+        const hash = this.useFrameHash ? window.location.hash : '';
+        const href = `https://x.com${getListPath(path, list.kind)}${hash}`;
         if (link.getAttribute('href') !== href) link.setAttribute('href', href);
         if (slot.getAttribute('data-yomikui-tweet-id') !== id) slot.setAttribute('data-yomikui-tweet-id', id);
         const text = list.kind === 'quotes' ? formatCount(counts?.quoteCount) : nativeRetweetCount(group, counts?.repostCount);
@@ -405,9 +427,9 @@
   }
 
   let controller;
-  function updateNative(settings) {
+  function updateNative(settings, options) {
     if (!controller && (settings.isLiveFeedColumn || !Object.values(normalizeSettings(settings)).some(Boolean))) return;
-    controller ??= new NativeActionsController();
+    controller ??= new NativeActionsController(options);
     controller.update(settings);
   }
 

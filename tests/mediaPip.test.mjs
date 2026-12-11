@@ -3,11 +3,10 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
 import { parseHTML } from 'linkedom';
-import { Clock, deferred, Events, settle } from './helpers.mjs';
+import { Clock, deferred, evaluate, Events, settle } from './helpers.mjs';
 
 const pipSource = readFileSync(new URL('../mediaPip.js', import.meta.url), 'utf8');
 const frameSource = readFileSync(new URL('../mediaPipFrame.js', import.meta.url), 'utf8');
-const frameBundle = readFileSync(new URL('../contentIframe.js', import.meta.url), 'utf8');
 const photo = name => ({ type: 'photo', src: `https://pbs.twimg.com/media/${name}.jpg` });
 const poster = 'https://pbs.twimg.com/ext_tw_video_thumb/123/img/poster.jpg';
 const videoUrl = 'https://video.twimg.com/ext_tw_video/123/vid/test.mp4';
@@ -268,19 +267,16 @@ test('clicking a video card surface toggles playback and leaves controls and lin
 
 test('the shipped timeline consumer finds the video of a repost original nested under legacy', () => {
   const { context, document, window, sent, state, video, button } = nativeFrame();
-  function shippedSection(start, end) {
-    const from = frameBundle.indexOf(start);
-    const to = frameBundle.indexOf(end, from + start.length);
-    assert.ok(from >= 0 && to > from);
-    return frameBundle.slice(from, to);
-  }
-  context.YomikuiTweetActions = { captureResponse() {} };
-  vm.runInContext([
-    shippedSection('function jD(e){', 'function fY(e){'),
-    shippedSection('function Yd(e){', 'function PD(e){'),
-    shippedSection('function hX(e){', 'var Ri="yomikui-download-btn"'),
-    'Wb();',
-  ].join('\n'), context);
+  window.self = window;
+  window.top = window.parent;
+  context.location = window.location = new URL('/home', xOrigin);
+  for (const file of ['tweetActions.js', 'mediaViewerDownload.js', 'nativeTweetMedia.js']) evaluate(context, file);
+  evaluate(context, 'contentIframe.js', bundle => {
+    const start = bundle.indexOf('function Wb(){');
+    const end = bundle.indexOf('var Ri="yomikui-download-btn"', start);
+    assert.ok(start >= 0 && end > start);
+    return bundle.slice(start, end) + '; Wb();';
+  });
 
   const original = { legacy: { id_str: '123', extended_entities: { media: [{
     type: 'video', media_url_https: poster,

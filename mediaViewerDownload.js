@@ -209,6 +209,5 @@
     sync();
   }
 
-  globalThis.YomikuiMediaViewerDownload = { install, icon, originalImageUrl, OverlayButton };
-  if (window.self === window.top) install();
+  globalThis.YomikuiMediaViewerDownload = { install, icon, originalImageUrl, OverlayButton, downloadInTab };
 })();

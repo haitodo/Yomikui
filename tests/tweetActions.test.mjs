@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
 import { parseHTML } from 'linkedom';
-import { Clock, Events, settle } from './helpers.mjs';
+import { Clock, evaluate, Events, settle } from './helpers.mjs';
 
 const source = readFileSync(new URL('../tweetActions.js', import.meta.url), 'utf8');
 const deckSource = readFileSync(new URL('../contentDeck.js', import.meta.url), 'utf8');
@@ -167,7 +167,7 @@ test('detail / permalink tweets show list buttons for standalone, quoted and ana
 });
 
 test('detail tweet page matching window.location associates the permalink tweet and keeps replies distinct', () => {
-  const html = nativeDetailTweet('401', { analytics: false }) + nativeTweet('501');
+  const html = nativeDetailTweet('401', { analytics: false }) + nativeTweet('501') + nativeDetailTweet('4017', { analytics: false });
   const { actions, document, window } = setup(html);
   window.location.pathname = '/author/status/401';
   const controller = new actions.NativeActionsController();
@@ -178,32 +178,43 @@ test('detail tweet page matching window.location associates the permalink tweet 
   const replyLinks = [...document.getElementById('actions-501').querySelectorAll('[data-yomikui-tweet-action] > a')];
   assert.equal(replyLinks[0].getAttribute('href'), 'https://x.com/author/status/501/quotes#yomikui-cidcolumn');
   assert.equal(replyLinks[1].getAttribute('href'), 'https://x.com/author/status/501/retweets#yomikui-cidcolumn');
+  const similarLinks = [...document.getElementById('actions-4017').querySelectorAll('[data-yomikui-tweet-action] > a')];
+  assert.equal(similarLinks[0].getAttribute('href'), 'https://x.com/author/status/4017/quotes#yomikui-cidcolumn');
+  assert.equal(similarLinks[1].getAttribute('href'), 'https://x.com/author/status/4017/retweets#yomikui-cidcolumn');
 });
 
 test('native text-only tweet counts arrive through the shipped response consumer and update without media', async () => {
   const { actions, context, document, clock, window } = setup(nativeTweet('101'));
   actions.updateNative(allEnabled);
-  const bundle = readFileSync(new URL('../contentIframe.js', import.meta.url), 'utf8');
-  const start = bundle.indexOf('function xX(e,t){');
-  const end = bundle.indexOf('var _H=', start);
-  // The existing media extractor returns nothing for a text-only tweet.
-  context.bH = () => [];
-  vm.runInContext(bundle.slice(start, end) + ';globalThis.consume = xX;', context);
+  window.self = window;
+  window.top = {};
+  window.location.href = 'https://x.com/home#yomikui-cidcolumn';
+  context.location = window.location;
+  for (const file of ['mediaPipFrame.js', 'mediaViewerDownload.js', 'nativeTweetMedia.js']) evaluate(context, file);
+  evaluate(context, 'contentIframe.js', bundle => {
+    const start = bundle.indexOf('function Wb(){');
+    const end = bundle.indexOf('var Ri="yomikui-download-btn"', start);
+    assert.ok(start >= 0 && end > start);
+    return bundle.slice(start, end) + '; Wb();';
+  });
   const payload = (quotes, retweets) => JSON.stringify({ data: { tweetResult: { result: {
     rest_id: '101', legacy: { id_str: '101', quote_count: quotes, retweet_count: retweets },
     quoted_status_result: { result: { legacy: { id_str: '999', quote_count: 99, retweet_count: 100 } } },
   } } } });
+  const consume = (quotes, retweets) => window.emit('yomikui-media-response', {
+    detail: { url: 'https://x.com/i/api/graphql/query/TweetDetail', body: payload(quotes, retweets) },
+  });
   const counter = kind => document.querySelector(`[data-yomikui-tweet-action="${kind}"] [data-yomikui-action-count]`);
   assert.equal(counter('quotes'), null);
-  context.consume('TweetDetail', payload(3, 5));
+  consume(3, 5);
   await clock.advance(80);
   assert.equal(counter('quotes').textContent, '3');
   assert.equal(counter('retweets').textContent, '5');
   assert.equal(document.querySelector('[data-yomikui-tweet-action="quotes"] a').getAttribute('aria-label'), '引用リツイート一覧 3');
-  context.consume('TweetDetail', payload(3, 5));
+  consume(3, 5);
   assert.equal(clock.timers.size, 0, 'unchanged counts must not schedule a DOM update');
   window.emit('yomikui-frame-column-visibility', { detail: { visible: false } });
-  context.consume('TweetDetail', payload(0, 1));
+  consume(0, 1);
   assert.equal(clock.timers.size, 0, 'hidden columns must not schedule updates');
   window.emit('yomikui-frame-column-visibility', { detail: { visible: true } });
   assert.equal(counter('quotes'), null);

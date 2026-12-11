@@ -6,8 +6,10 @@ import { browserEnvironment, Element, Events, evaluate, settle } from './helpers
 const URL_A = 'https://x.com/i/api/graphql/abcdefghij/HomeLatestTimeline';
 const URL_B = 'https://x.com/i/api/graphql/klmnopqrst/SearchTimeline';
 
-function mediaSetup() {
+function mediaSetup({ pathname = '/home', topLevel = false } = {}) {
   const env = browserEnvironment();
+  env.window.location = new URL(pathname, 'https://x.com');
+  if (topLevel) env.window.parent = env.window.top = env.window;
   let clones = 0;
   let stringifies = 0;
   const response = { clone() { clones++; return { text: async () => '{"tweets":[]}' }; } };
@@ -20,7 +22,7 @@ function mediaSetup() {
   }
   Object.assign(env.context, {
     XMLHttpRequest: XHR,
-    location: { hash: '', pathname: '/home' },
+    location: env.window.location,
     JSON: { stringify(value) { stringifies++; return JSON.stringify(value); } },
   });
   evaluate(env.context, 'mediaInterceptor.js');
@@ -51,14 +53,39 @@ test('ordinary fetch still publishes media responses and ignores unrelated reque
   assert.equal(env.clones, 1);
 });
 
-test('top-level pages leave native fetch and XHR untouched', () => {
-  const env = browserEnvironment();
-  env.window.top = env.window;
-  const fetch = async () => {};
-  env.window.fetch = fetch;
-  evaluate(env.context, 'mediaInterceptor.js');
-  assert.equal(env.window.fetch, fetch);
-  assert.equal(env.window.__yomikuiMediaInterceptorInstalled, undefined);
+test('normal top-level pages publish timeline bodies from fetch and XHR', async () => {
+  for (const pathname of ['/home', '/yomikui/status/01']) {
+    const env = mediaSetup({ pathname, topLevel: true });
+    assert.equal(await env.window.fetch(URL_A), env.response);
+    const xhr = new env.XHR();
+    xhr.open('GET', URL_B);
+    xhr.send();
+    xhr.emit('load');
+    await settle();
+    assert.deepEqual(env.bodies.map(event => event.url).sort(), [URL_A, URL_B]);
+    assert.ok(env.bodies.every(event => event.body === '{"tweets":[]}'));
+
+    for (const unrelated of [
+      'https://example.com/i/api/graphql/abcdefghij/HomeLatestTimeline',
+      'https://x.com/settings?operation=HomeLatestTimeline',
+      'https://x.com/i/api/graphql/abcdefghij/HomeTimelineUnrelated',
+    ]) await env.window.fetch(unrelated);
+    assert.equal(env.clones, 1);
+  }
+});
+
+test('the reserved Deck document leaves native fetch and XHR untouched', async () => {
+  for (const pathname of ['/yomikui/status/0', '/yomikui/status/0/?foo=bar']) {
+    const env = mediaSetup({ pathname, topLevel: true });
+    await env.window.fetch(URL_A);
+    const xhr = new env.XHR();
+    xhr.open('GET', URL_B);
+    xhr.send();
+    xhr.emit('load');
+    assert.equal(env.window.__yomikuiMediaInterceptorInstalled, undefined);
+    assert.equal(env.clones, 0);
+    assert.deepEqual(env.bodies, []);
+  }
 });
 
 test('reopened XHR uses one listener, reports its current URL, and ignores unrelated reuse', () => {

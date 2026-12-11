@@ -40,6 +40,9 @@
   "app_download_media": {
     "message": "メディアを保存"
   },
+  "tweet_action_download": {
+    "message": "ダウンロード"
+  },
   "app_loading_media": {
     "message": "画像を読み込み中…"
   },
