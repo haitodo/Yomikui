@@ -103,6 +103,29 @@ test('refresh uses the manual instant top operation and waits for paint and sett
   assert.equal(env.clock.timers.size, 0);
 });
 
+test('a nonzero offset at the settling check requires two fresh painted frames before refreshing', async () => {
+  const env = setup(home({ selected: 'following', banner: 'Show new posts' }));
+  env.window.requestAnimationFrame = env.clock.requestAnimationFrame;
+  env.window.cancelAnimationFrame = env.clock.cancelAnimationFrame;
+  let clicks = 0;
+  env.document.getElementById('new-posts').addEventListener('click', () => {
+    clicks++;
+    env.document.getElementById('tweets').innerHTML = tweet('202');
+  });
+  const { pending } = await beginNative(env);
+  for (let i = 0; i < 12; i++) env.clock.frame(16);
+  env.scroller.scrollTop = 320;
+  await env.clock.advance(8);
+  assert.equal(clicks, 0);
+
+  env.scroller.scrollTop = 0;
+  env.clock.frame(8); await settle();
+  assert.equal(clicks, 0, 'the prior painted frames no longer count after a nonzero sample');
+  env.clock.frame(16); await settle();
+  assert.equal(clicks, 1);
+  assert.equal((await pending).status, 'updated');
+});
+
 test('an ignored or rebounding top scroll retries once and times out without clicking', async () => {
   for (const rebounds of [false, true]) {
     const env = setup();
@@ -464,6 +487,38 @@ test('floating refresh marks the pre-update first post after top preparation, in
   }
 });
 
+test('floating Home refresh restores the top after the new-posts banner becomes ready', async t => {
+  const env = homeFrameSetup('following', { banner: 'Show new posts' });
+  const banner = env.document.getElementById('new-posts');
+  let driftQueued = false;
+  banner.checkVisibility = () => {
+    if (!driftQueued) {
+      driftQueued = true;
+      // X can restore a scroll offset after the banner was found, before the refresh resumes.
+      queueMicrotask(() => { env.scroller.scrollTop = 320; });
+    }
+    return true;
+  };
+  const clicks = [];
+  env.document.getElementById('following').addEventListener('click', () => clicks.push('tab'));
+  banner.addEventListener('click', () => {
+    clicks.push(env.scroller.scrollTop);
+    env.document.getElementById('tweets').innerHTML = tweet('202');
+  });
+  const installed = env.api.installFrame(env.options);
+  t.after(() => installed.dispose());
+
+  env.send();
+  await settle(); await env.clock.advance(200);
+  assert.equal(driftQueued, true);
+  assert.deepEqual(clicks, []);
+
+  await env.clock.advance(800);
+  assert.deepEqual(clicks, [0]);
+  assert.equal(env.messages.at(-1).data.status, 'updated');
+  assert.equal(env.messages.at(-1).data.method, 'new-posts');
+});
+
 test('a late banner after the tab click is loaded once with time to confirm the new posts', async () => {
   const env = homeFrameSetup('recommended', { extra: '<div role="button" id="new-posts" hidden>Show new posts</div>' });
   const clicks = [], banner = env.document.getElementById('new-posts');
@@ -700,6 +755,60 @@ test('search reload retains the old top post until it renders later while scroll
   assert.equal(replacement.reloads.length, 0);
   assert.equal(replacement.storage.has(reloadKey), false);
   resumed.dispose(); installed.dispose();
+});
+
+for (const [description, disconnect] of [
+  ['a replacement for a detached container', true],
+  ['a second connected container with a remaining scroll offset', false],
+]) {
+  test(`search refresh reaches the top of ${description} before reloading`, async t => {
+    const env = searchSetup();
+    env.scroller.isConnected = true;
+    const otherScroller = { scrollTop: 480, isConnected: true };
+    // The native resolver prefers the scrollable element with the largest offset.
+    const getScroller = () => !env.scroller.isConnected || (!disconnect && otherScroller.scrollTop > env.scroller.scrollTop)
+      ? otherScroller : env.scroller;
+    const installed = env.api.installFrame({ ...env.options, getScroller });
+    t.after(() => installed.dispose());
+    const topOnReload = [];
+    const reload = env.window.location.reload;
+    env.window.location.reload = () => {
+      topOnReload.push(getScroller().scrollTop);
+      reload();
+    };
+
+    env.send();
+    if (disconnect) env.clock.setTimeout(() => { env.scroller.isConnected = false; }, 80);
+    await env.clock.advance(199);
+    assert.equal(env.reloads.length, 0, 'the reload waits for top preparation');
+
+    await env.clock.advance(2201);
+    assert.deepEqual(topOnReload, [0]);
+    assert.equal(otherScroller.scrollTop, 0);
+    assert.equal(env.messages.at(-1).data.type, P + 'reloading');
+  });
+}
+
+test('search refresh waits for a corrected scroll container to stay at the top before reloading', async t => {
+  const env = searchSetup();
+  let corrections = 0;
+  const otherScroller = {
+    scrollTop: 480,
+    scrollTo({ top }) {
+      corrections++;
+      this.scrollTop = top;
+      env.clock.setTimeout(() => { this.scrollTop = 480; }, 100);
+    },
+  };
+  const getScroller = () => otherScroller.scrollTop > env.scroller.scrollTop ? otherScroller : env.scroller;
+  const installed = env.api.installFrame({ ...env.options, getScroller });
+  t.after(() => installed.dispose());
+
+  env.send();
+  await env.clock.advance(2400);
+  assert.ok(corrections > 0, 'the remaining scroll offset was corrected before it rebounded');
+  assert.equal(env.reloads.length, 0);
+  assert.equal(env.messages.at(-1).data.reason, 'scroll-top');
 });
 
 for (const [kind, create] of [['explore', exploreSetup], ['search', searchSetup]]) {

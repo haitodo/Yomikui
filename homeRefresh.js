@@ -20,6 +20,7 @@
   const REQUEST_TIMEOUT = 11000;
   const RELOAD_TIMEOUT = 20000;
   const TAB_READY_TIMEOUT = 4000;
+  const SCROLL_SETTLE_MS = 200;
   const SCROLL_TOP_TIMEOUT = 1200;
   const NEW_POSTS_WAIT = 600;
   const UPDATE_TIMEOUT = 5000;
@@ -174,6 +175,7 @@
   }
 
   function isAtTop(scroller) {
+    if (scroller?.isConnected === false) return false;
     const top = scroller?.scrollTop ?? window.scrollY ?? 0;
     return Number.isFinite(top) && Math.abs(top) <= 1;
   }
@@ -201,20 +203,35 @@
       if (reason) return reason;
       const path = currentPath();
       let scroller = this.getScroller();
-      globalThis.YomikuiHomeScroll.scrollToTop(scroller);
+      if (scroller?.isConnected !== false) globalThis.YomikuiHomeScroll.scrollToTop(scroller);
       // Confirm two painted frames at the top as well as X's short settling
-      // interval. A stalled/overridden scroll must never turn into a refresh.
+      // interval before attempting to refresh.
       const schedule = window.requestAnimationFrame?.bind(window) ?? (callback => setTimeout(callback, 16));
       const unschedule = window.cancelAnimationFrame?.bind(window) ?? clearTimeout;
       return new Promise((resolve, reject) => {
-        let frame = null, paints = 0, settled = false, finished = false;
+        let frame = null, settleTimer = null, paints = 0, settled = false, finished = false;
+        const resolveAfter = Date.now() + SCROLL_SETTLE_MS;
+        const startSettling = () => {
+          settled = false;
+          clearTimeout(settleTimer);
+          settleTimer = setTimeout(confirmSettled, SCROLL_SETTLE_MS);
+        };
         const guard = () => currentPath() !== path ? 'target-changed' : this.unavailableReason(target);
         const atTop = () => {
           // Sample the known scroll offset during settling. Resolving all
           // candidate containers is only necessary on replacement or confirmation.
-          if (settled || scroller?.isConnected === false) {
+          if (settled || Date.now() >= resolveAfter || scroller?.isConnected === false) {
             const current = this.getScroller();
-            if (current !== scroller) { paints = 0; scroller = current; }
+            if (current !== scroller) {
+              scroller = current;
+              paints = 0;
+              // Moving one container can reveal another with a remaining offset.
+              if (scroller?.isConnected !== false && !isAtTop(scroller)) {
+                globalThis.YomikuiHomeScroll.scrollToTop(scroller);
+                startSettling();
+                return false;
+              }
+            }
           }
           return isAtTop(scroller);
         };
@@ -237,14 +254,16 @@
             frame = schedule(sample);
           } catch (error) { finish(null, error); }
         };
-        const settleTimer = setTimeout(() => {
+        const confirmSettled = () => {
           settled = true;
           try {
             const reason = guard();
             if (reason) finish(reason);
-            else if (atTop() && paints >= 2) finish(null);
+            else if (!atTop()) paints = 0;
+            else if (paints >= 2) finish(null);
           } catch (error) { finish(null, error); }
-        }, 200);
+        };
+        startSettling();
         const deadline = setTimeout(() => finish('scroll-top'), SCROLL_TOP_TIMEOUT);
         signal?.addEventListener('abort', cancel, { once: true });
         if (signal?.aborted) cancel();
@@ -291,12 +310,14 @@
       const position = target === 'recommended' ? this.positions.begin(signal) : null;
       let updated = false, method;
       try {
-        reason = await this.prepareForNewPosts(signal, target, guard);
-        if (reason === 'scroll-top') reason = await this.prepareForNewPosts(signal, target, guard);
-        checkAbort(signal);
-        reason ||= guard();
+        for (let attempt = 0; attempt < 2; attempt++) {
+          reason = await this.prepareForNewPosts(signal, target, guard);
+          checkAbort(signal);
+          reason ||= guard();
+          if (!reason && !isAtTop(this.getScroller())) reason = 'scroll-top';
+          if (reason !== 'scroll-top') break;
+        }
         if (reason) return { status: 'skipped', reason };
-        if (!isAtTop(this.getScroller())) return { status: 'skipped', reason: 'scroll-top' };
         const selected = globalThis.YomikuiHomeScroll.selectedTimelineTab();
         const banner = newPostsButton();
         if (!selected?.isConnected || (!banner && selected.getAttribute('aria-disabled') === 'true')) {
@@ -380,9 +401,14 @@
         finish(job, { status: 'skipped', reason: 'cooldown' });
         return;
       }
-      const preparation = await refresher.prepare(job.abort.signal, kind);
-      if (preparation || !reloadTabMatches(kind, options.getSettings)) {
-        finish(job, { status: 'skipped', reason: preparation || 'target-changed' });
+      const path = currentPath();
+      let skipReason = await refresher.prepare(job.abort.signal, kind);
+      checkAbort(job.abort.signal);
+      skipReason ||= refresher.unavailableReason(kind);
+      if (!skipReason && (currentPath() !== path || !reloadTabMatches(kind, options.getSettings))) skipReason = 'target-changed';
+      if (!skipReason && !isAtTop(options.getScroller())) skipReason = 'scroll-top';
+      if (skipReason) {
+        finish(job, { status: 'skipped', reason: skipReason });
         return;
       }
       // This one-shot receipt survives this column's document replacement. It
