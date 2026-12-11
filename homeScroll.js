@@ -10,8 +10,12 @@
   const VALID_DELTA_MODES = new Set([0, 1, 2]);
   const STATUS_ID_RE = /\/status\/(\d+)/;
   const wheelScrollers = new WeakMap();
-  const WHEEL_SCROLLER_CACHE_MS = 120;
+  const WHEEL_SCROLLER_IDLE_MS = 120;
+  const WHEEL_SCROLLER_MAX_AGE_MS = 1000;
+  const SCROLL_CORRECTION_MS = 1200;
   const primary = () => document.querySelector('[data-testid="primaryColumn"]');
+  const readingPath = () => window.location.pathname + (window.location.search || '');
+  const scrollOffset = scroller => scroller?.scrollTop ?? window.scrollY ?? 0;
   const READING_TYPES = new Set(['home', 'following', 'notifications', 'explore', 'search', 'bookmarks', 'likes', 'customUrl']);
   const isReadableColumn = column => !!column && !column.liveFeed && READING_TYPES.has(column.type);
   const isReadingAction = ({ mode, deltaY, deltaMode = 0 }) => mode === 'top' ||
@@ -68,7 +72,7 @@
       this.kind = undefined;
       this.path = null;
       this.observer = new MutationObserver(records => {
-        if (window.location.pathname !== this.path || records.some(record => {
+        if (readingPath() !== this.path || records.some(record => {
           const target = record.target.nodeType === 1 ? record.target : record.target.parentElement;
           if (record.type === 'characterData') {
             return !!target?.closest('[role="tab"], [role="tablist"]');
@@ -92,9 +96,11 @@
 
     refresh(force = false) {
       if (this.disposed) return;
-      this.path = window.location.pathname;
+      const path = readingPath();
+      const changedPath = this.path !== path;
+      this.path = path;
       const kind = this.visible && !document.hidden && !this.pageHidden ? readingKind(this.getSettings) : null;
-      if (force || kind !== this.kind) { this.kind = kind; this.onChange(kind); }
+      if (force || changedPath || kind !== this.kind) { this.kind = kind; this.onChange(kind); }
     }
 
     schedule() {
@@ -180,15 +186,35 @@
     else window.scrollTo(options);
   }
 
+  function findWheelScroller(item) {
+    const root = document.scrollingElement;
+    const post = item.closest('[data-testid="cellInnerDiv"], article, [data-testid="trend"]') ?? item;
+    for (let element = post.parentElement; element && element !== root; element = element.parentElement) {
+      const overflow = window.getComputedStyle(element).overflowY;
+      if (overflow !== 'auto' && overflow !== 'scroll' && overflow !== 'overlay') continue;
+      if (element === document.body && root === document.documentElement) {
+        const rootStyle = window.getComputedStyle(root);
+        if (rootStyle.overflowX === 'visible' && rootStyle.overflowY === 'visible') continue;
+      }
+      if (element.scrollHeight > element.clientHeight) return element;
+    }
+    return root;
+  }
+
   // Resolving the native scroller measures several possible containers. Reuse
-  // it for a short burst on the same page while continuing to check input guards.
-  function getReadingScroller(column, kind, getScroller) {
-    const path = window.location.pathname + (window.location.search || '');
-    const now = Date.now(), cached = wheelScrollers.get(column);
+  // it during continuous input and periodically check for layout changes.
+  function getReadingScroller(column, kind, getScroller, item) {
+    const path = readingPath();
+    const now = globalThis.performance?.now() ?? Date.now();
+    const cached = wheelScrollers.get(column);
     if (cached && cached.path === path && cached.kind === kind && cached.resolve === getScroller &&
-        now < cached.expires && cached.element?.isConnected !== false) return cached.element;
-    const element = getScroller();
-    wheelScrollers.set(column, { path, kind, resolve: getScroller, element, expires: now + WHEEL_SCROLLER_CACHE_MS });
+        now - cached.lastUsed < WHEEL_SCROLLER_IDLE_MS && now - cached.measuredAt < WHEEL_SCROLLER_MAX_AGE_MS &&
+        cached.element?.isConnected !== false && (!cached.element?.contains || cached.element.contains(item))) {
+      cached.lastUsed = now;
+      return cached.element;
+    }
+    const element = getScroller(item);
+    wheelScrollers.set(column, { path, kind, resolve: getScroller, element, lastUsed: now, measuredAt: now });
     return element;
   }
 
@@ -207,7 +233,7 @@
     return draft ? 'draft' : null;
   }
 
-  function navigate({ getSettings, getScroller, mode, deltaY, deltaMode = 0, group, beforeMove }) {
+  function navigate({ getSettings, getScroller, getWheelScroller = getScroller, mode, deltaY, deltaMode = 0, group, beforeMove }) {
     if (!isReadingAction({ mode, deltaY, deltaMode })) {
       return { status: 'skipped', reason: 'unavailable' };
     }
@@ -221,19 +247,19 @@
     const blocked = interactionBlockReason();
     if (blocked) return { status: 'skipped', reason: blocked };
     if (!column) return { status: 'skipped', reason: 'unavailable' };
-    const scroller = mode === 'wheel' ? getReadingScroller(column, kind, getScroller) : getScroller();
-    const rootScroller = !scroller || scroller === document.scrollingElement ||
-      scroller === document.documentElement || scroller === document.body;
-    const wheelScroller = rootScroller ? window : scroller;
     const itemSelector = kind === 'explore' ? EXPLORE_ITEM_SELECTOR : 'article[data-testid="tweet"]';
+    const item = column.querySelector(itemSelector);
+    if (!item) return { status: 'skipped', reason: 'unavailable' };
+    const scroller = mode === 'wheel' ? getReadingScroller(column, kind, getWheelScroller, item) : getScroller();
+    const rootScroller = !scroller || scroller === (document.scrollingElement ?? document.documentElement);
+    const wheelScroller = rootScroller ? window : scroller;
     if (mode === 'wheel' && wheelScroller.scrollBy) {
-      if (!column.querySelector(itemSelector)) return { status: 'skipped', reason: 'unavailable' };
       let unit = 1;
       if (deltaMode === 1) unit = parseFloat(window.getComputedStyle?.(scroller ?? document.documentElement).lineHeight) || 16;
       if (deltaMode === 2) unit = viewportHeight(scroller, rootScroller);
       const amount = deltaY * unit;
       if (!Number.isFinite(amount) || !Number.isFinite(unit) || unit <= 0) return { status: 'skipped', reason: 'unavailable' };
-      beforeMove?.();
+      beforeMove?.(scroller);
       // Let the browser clamp a relative scroll. Pixel/line wheel input needs
       // no post bounds, viewport measurement, or readback after moving.
       wheelScroller.scrollBy({ top: amount, behavior: 'instant' });
@@ -242,7 +268,6 @@
     const height = viewportHeight(scroller, rootScroller);
     if (!Number.isFinite(height) || height <= 0) return { status: 'skipped', reason: 'unavailable' };
     if (mode === 'top') {
-      if (!column.querySelector(itemSelector)) return { status: 'skipped', reason: 'unavailable' };
       const top = scroller?.scrollTop ?? window.scrollY ?? 0;
       beforeMove?.();
       scrollToTop(scroller);
@@ -261,7 +286,7 @@
     const limit = Math.max(0, extent - (rootScroller ? window.innerHeight : scroller.clientHeight));
     const next = Math.max(0, Math.min(limit, top + deltaY * (deltaMode === 2 ? height : lineHeight)));
     if (!Number.isFinite(next)) return { status: 'skipped', reason: 'unavailable' };
-    beforeMove?.();
+    beforeMove?.(scroller);
     const options = { top: next, behavior: 'instant' };
     if (scroller?.scrollTo) scroller.scrollTo(options);
     else if (scroller && !rootScroller) scroller.scrollTop = next;
@@ -275,18 +300,20 @@
       this.getScroller = getScroller;
     }
 
-    begin(signal) {
+    begin(signal, { mode, isCurrent = () => isRecommendedHome(this.getSettings()) } = {}) {
       this.cancel();
-      const mode = getMode(this.getSettings());
+      const currentMode = () => mode ?? getMode(this.getSettings());
+      const startMode = currentMode();
       let anchors = [], top = 0;
-      if (mode === 'preserve') {
-        top = this.getScroller()?.scrollTop ?? window.scrollY ?? 0;
+      if (startMode === 'preserve') {
+        top = scrollOffset(this.getScroller());
         anchors = articles().map(article => ({ id: tweetId(article), rect: article.getBoundingClientRect() }))
           .filter(({ id, rect }) => id && rect.bottom > 0 && rect.top < (window.innerHeight ?? Infinity))
           .map(({ id, rect }) => ({ id, top: rect.top }));
       }
       const job = {
-        mode, top, anchors, signal, changed: false, requested: false, applying: false, timers: new Set(),
+        mode: startMode, top, anchors, signal, changed: false, requested: false, applying: false, timers: new Set(),
+        isCurrent: () => currentMode() === startMode && isCurrent(),
       };
       this.job = job;
       job.cancel = () => this.cancel(job);
@@ -304,7 +331,7 @@
       job.requested = true;
       job.signature = signature();
       job.observer = new MutationObserver(() => {
-        if (!isRecommendedHome(this.getSettings())) { job.cancel(); return; }
+        if (!job.isCurrent()) { job.cancel(); return; }
         const next = signature();
         if (next && next !== job.signature) {
           job.signature = next;
@@ -313,13 +340,42 @@
         if (job.changed) this.schedule(job);
       });
       job.observer.observe(primary(), { childList: true, subtree: true });
+      this.watch(job);
+      this.later(job, () => this.finish(job), timeout);
+    }
+
+    confirm(job) {
+      if (this.job !== job || !job || job.changed) return;
+      job.changed = true;
+      try {
+        if (job.mode === 'preserve') job.anchorObserver = new MutationObserver(() => this.schedule(job));
+        this.watch(job);
+        this.apply(job);
+        this.settle(job);
+      } catch {
+        this.cancel(job);
+      }
+    }
+
+    watch(job) {
       job.scroll = () => { if (job.changed && !job.applying) this.schedule(job); };
       window.addEventListener('scroll', job.scroll, { capture: true, passive: true });
       if (typeof ResizeObserver !== 'undefined') {
         job.resize = new ResizeObserver(() => { if (job.changed) this.schedule(job); });
-        job.resize.observe(primary());
       }
-      this.later(job, () => this.finish(job), timeout);
+    }
+
+    watchColumn(job) {
+      if (!job.resize && !job.anchorObserver) return;
+      const column = primary();
+      if (job.column === column) return;
+      job.resize?.disconnect();
+      job.anchorObserver?.disconnect();
+      job.column = column;
+      if (column) {
+        job.resize?.observe(column);
+        job.anchorObserver?.observe(column, { childList: true, subtree: true });
+      }
     }
 
     later(job, callback, ms) {
@@ -327,49 +383,64 @@
       job.timers.add(timer);
     }
 
-    schedule(job) {
+    schedule(job, followUp = true) {
       if (this.job !== job || job.pending) return;
       job.pending = true;
       this.later(job, () => {
         job.pending = false;
-        this.apply(job);
+        this.apply(job, followUp);
       }, 0);
-      if (!job.settling) {
-        job.settling = true;
-        this.later(job, () => this.finish(job), 1200);
-      }
+      this.settle(job);
     }
 
-    apply(job) {
+    settle(job) {
+      if (this.job !== job || job.settling) return;
+      job.settling = true;
+      this.later(job, () => this.finish(job), SCROLL_CORRECTION_MS);
+    }
+
+    apply(job, followUp = true) {
       if (this.job !== job) return;
-      if (!isRecommendedHome(this.getSettings()) || getMode(this.getSettings()) !== job.mode) { job.cancel(); return; }
-      const scroller = this.getScroller();
-      const current = scroller?.scrollTop ?? window.scrollY ?? 0;
-      let top = 0;
-      if (job.mode === 'preserve') {
-        const anchorMap = new Map(job.anchors.map((item, index) => [item.id, { top: item.top, index }]));
-        let bestIndex = Infinity, bestMatch = null;
-        for (const article of primary()?.querySelectorAll('article[data-testid="tweet"]') ?? []) {
-          const match = anchorMap.get(tweetId(article));
-          if (match && match.index < bestIndex) {
-            bestIndex = match.index;
-            bestMatch = { article, top: match.top };
-            if (bestIndex === 0) break;
-          }
-        }
-        top = bestMatch ? current + bestMatch.article.getBoundingClientRect().top - bestMatch.top : job.top;
-      }
-      if (Math.abs(current - top) < 1) return;
-      job.applying = true;
       try {
-        if (scroller) scroller.scrollTop = Math.max(0, top);
+        // True allows correction, null waits for a replacement layout, and false cancels.
+        const isCurrent = job.isCurrent();
+        if (isCurrent === false) { job.cancel(); return; }
+        this.watchColumn(job);
+        if (isCurrent !== true) return;
+        const scroller = this.getScroller();
+        if (scroller?.isConnected === false) return;
+        const current = scrollOffset(scroller);
+        let top = 0;
+        if (job.mode === 'preserve') {
+          const anchorMap = new Map(job.anchors.map((item, index) => [item.id, { top: item.top, index }]));
+          let bestIndex = Infinity, bestMatch = null;
+          for (const article of primary()?.querySelectorAll('article[data-testid="tweet"]') ?? []) {
+            const match = anchorMap.get(tweetId(article));
+            if (match && match.index < bestIndex) {
+              bestIndex = match.index;
+              bestMatch = { article, top: match.top };
+              if (bestIndex === 0) break;
+            }
+          }
+          top = bestMatch ? current + bestMatch.article.getBoundingClientRect().top - bestMatch.top : job.top;
+        }
+        if (Math.abs(current - top) < 1) return;
+        job.applying = true;
+        if (job.mode === 'top') {
+          scrollToTop(scroller);
+          // An offset on another scroller can become visible after this move.
+          if (followUp && Math.abs(scrollOffset(scroller)) < 1) this.schedule(job, false);
+        } else if (scroller) scroller.scrollTop = Math.max(0, top);
         else window.scrollTo({ top: Math.max(0, top), behavior: 'instant' });
+      } catch {
+        // The confirmed refresh is independent of a scroller disappearing during correction.
+        job.cancel();
       } finally { job.applying = false; }
     }
 
     finish(job = this.job) {
       if (this.job !== job || !job) return;
-      this.apply(job);
+      this.apply(job, false);
       this.cancel(job);
     }
 
@@ -378,6 +449,7 @@
       this.job = null;
       job.observer?.disconnect();
       job.resize?.disconnect();
+      job.anchorObserver?.disconnect();
       job.timers.forEach(clearTimeout);
       for (const type of ['wheel', 'touchmove', 'pointerdown', 'keydown']) window.removeEventListener(type, job.input, true);
       if (job.scroll) window.removeEventListener('scroll', job.scroll, true);
@@ -424,5 +496,5 @@
     ] });
   }
 
-  globalThis.YomikuiHomeScroll = Object.freeze({ getMode, isNewPostsButton, Tracker, clickWithHeaderLayout, SettingsControl, isReadableColumn, isReadingAction, readingKind, ReadingContext, READING_GROUPS, REFRESH_KINDS, isRefreshableKind, isReloadRefreshKind, navigate, scrollToTop, selectedTimelineTab, tweetId, tweetSignature, interactionBlockReason, isRecommendedTab: recommended });
+  globalThis.YomikuiHomeScroll = Object.freeze({ getMode, isNewPostsButton, Tracker, clickWithHeaderLayout, SettingsControl, isReadableColumn, isReadingAction, readingKind, ReadingContext, READING_GROUPS, REFRESH_KINDS, isRefreshableKind, isReloadRefreshKind, navigate, findWheelScroller, scrollToTop, selectedTimelineTab, tweetId, tweetSignature, interactionBlockReason, isRecommendedTab: recommended });
 })();

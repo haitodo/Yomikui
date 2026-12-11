@@ -358,6 +358,27 @@ test("openInPlace resets scroll position to top on navigation and content arriva
   assert.equal(primary.scrollTop, 0);
 });
 
+test("cancelling navigation scroll correction still allows arrival to be recognized", async () => {
+  const { routing, document, observers, clock } = setup('<main data-testid="primaryColumn"></main>');
+  const primary = document.querySelector('[data-testid="primaryColumn"]');
+  primary.scrollTop = 500;
+  routing.openInPlace("/search?q=posts");
+  assert.equal(primary.scrollTop, 0);
+  const arrival = observers.at(-1);
+  routing.cancelInitialScroll();
+  assert.equal(arrival.connected, true);
+
+  primary.scrollTop = 240;
+  clock.frame(16);
+  await clock.advance(160);
+  assert.equal(primary.scrollTop, 240);
+  primary.innerHTML = '<article data-testid="tweet"><a href="/alice/status/200">New post</a></article>';
+  arrival.emit();
+  await clock.advance(100);
+  assert.equal(arrival.connected, false);
+  assert.equal(primary.scrollTop, 240);
+});
+
 test("tweet footer list buttons open at the top in the same column", () => {
   for (const kind of ["quotes", "retweets"]) {
     const { context, document, window, routing, activate } = setup(`

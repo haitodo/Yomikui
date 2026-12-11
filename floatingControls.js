@@ -4,7 +4,10 @@
   const PREFIX = 'yomikui-home-refresh-';
   const NAVIGATION_TIMEOUT_MS = 1200;
   const READING_ACTION_INTERVAL_MS = 300;
-  const WHEEL_SMOOTH_MS = 80;
+  const WHEEL_SMOOTH_MS = 144;
+  const WHEEL_FIRST_STEP_MS = 4;
+  const WHEEL_MAX_STEP_MS = 32;
+  const WHEEL_SMOOTH_MIN_PIXELS = 48;
   const STORAGE_KEY = 'yomikui_floating_controls_v1';
   const TARGETS_KEY = 'yomikui_reading_targets_v1';
   const GROUPS = Object.freeze({ recommended: 'おすすめ', following: 'フォロー中', search: '検索結果', explore: '話題を検索' });
@@ -23,7 +26,7 @@
     for (const key of keysA) if (a[key] !== b[key]) return false;
     return true;
   };
-  const wheelTime = () => globalThis.performance?.now() ?? Date.now();
+  const wheelTime = frameTime => globalThis.performance ? frameTime ?? globalThis.performance.now() : Date.now();
   const readable = column => globalThis.YomikuiHomeScroll.isReadableColumn(column);
   const REASONS = {
     hidden: '画面外・非表示', draft: '投稿を入力中', dialog: 'ダイアログを表示中',
@@ -92,6 +95,7 @@
       x: normalizeCoord(value?.x),
       y: normalizeCoord(value?.y),
       hideEmpty: value?.hideEmpty !== false,
+      smoothWheel: value?.smoothWheel !== false,
       color: Object.hasOwn(COLORS, value?.color) ? value.color : 'bluegray',
       transparency: Number.isFinite(value?.transparency) ? Math.max(0, Math.min(80, Math.round(value.transparency / 5) * 5)) : 0,
       minimized: Object.freeze(minimized),
@@ -217,15 +221,15 @@
     return ids;
   }
 
-  function forwardWheel(frame, action) {
+  function forwardWheel(frame, action, wheelScope) {
     if (frame.origin === window.location.origin) {
       // Both content scripts use the extension's isolated world. Calling the
       // live frame there avoids waiting for a queued message task before paint.
-      try { if (frame.window.YomikuiHomeRefresh?.scrollFrame?.(window, action)) return; } catch {}
+      try { if (frame.window.YomikuiHomeRefresh?.scrollFrame?.(window, action, wheelScope)) return; } catch {}
     }
     // Cross-origin frames and frames without a direct handler still use the
     // original message with an exact target origin.
-    try { frame.window.postMessage({ type: PREFIX + 'scroll', requestId: crypto.randomUUID(), ...action }, frame.origin); } catch {}
+    try { frame.window.postMessage({ type: PREFIX + 'scroll', requestId: crypto.randomUUID(), sentAt: Date.now(), wheelScope, ...action }, frame.origin); } catch {}
   }
 
   class ReadingController {
@@ -254,7 +258,8 @@
         if (!frame?.window || event.source !== frame.window || event.origin !== frame.origin || !trusted(event.origin)) return;
         if (data.type === PREFIX + 'context') {
           if (!VALID_CONTEXT_KINDS.has(data.kind)) return;
-          this.contexts.set(column.id, { ...frame, kind: data.kind });
+          const wheelScope = typeof data.wheelScope === 'string' && data.wheelScope.length <= 100 ? data.wheelScope : undefined;
+          this.contexts.set(column.id, { ...frame, kind: data.kind, wheelScope });
           this.publishContexts();
         } else if (this.getVisibleIds(new Set([column.id])).has(column.id)) this.requestContext(column, true);
         return;
@@ -311,6 +316,16 @@
 
     request(column, frame, group) {
       return new Promise(resolve => {
+        const action = { columnId: column.id, mode: 'top', ...(group ? { group } : {}) };
+        if (frame.origin === window.location.origin) {
+          try {
+            const result = frame.window.YomikuiHomeRefresh?.navigateFrame?.(window, action);
+            if (NAVIGATED_STATUSES.has(result?.status)) {
+              resolve({ columnId: column.id, title: column.title, ...result });
+              return;
+            }
+          } catch {}
+        }
         const id = crypto.randomUUID();
         const pending = { columnId: column.id, frame: frame.window, origin: frame.origin };
         pending.finish = result => {
@@ -320,65 +335,77 @@
         };
         this.pending.set(id, pending);
         pending.timer = setTimeout(() => pending.finish({ status: 'failed', reason: 'timeout' }), NAVIGATION_TIMEOUT_MS);
-        try { frame.window.postMessage({ type: PREFIX + 'navigate', requestId: id, columnId: column.id, mode: 'top', ...(group ? { group } : {}) }, frame.origin); }
+        try { frame.window.postMessage({ type: PREFIX + 'navigate', requestId: id, ...action }, frame.origin); }
         catch { pending.finish({ status: 'failed', reason: 'error' }); }
       });
     }
 
-    wheel({ target = 'all', deltaY, deltaMode = 0 }) {
+    wheel({ target = 'all', deltaY, deltaMode = 0, smoothWheel = true }) {
       if (this.disposed || document.hidden || !globalThis.YomikuiHomeScroll.isReadingAction({ mode: 'wheel', deltaY, deltaMode })) return false;
-      const state = this.getState();
-      if (!state.columns.some(column => this.visible.has(column.id) && readable(column) &&
-          matchesReadingTarget(column, target, this.columnKind(column.id)))) return false;
-      if (this.active && !this.active.cancelled) { this.active.cancelledByWheel = true; this.cancel(); }
-      // Keep fine trackpad input and page units exact. Split large integral
-      // pixel steps and multi-line notches into whole units to avoid rounding drift.
-      const smooth = this.wheelMotion?.matches === true && Number.isSafeInteger(deltaY) &&
-        ((deltaMode === 0 && Math.abs(deltaY) >= 64) || (deltaMode === 1 && Math.abs(deltaY) > 1));
+      const { activeWorkspaceId: workspaceId } = this.getState();
+      // Keep fine trackpad input and page units responsive. Smooth larger
+      // pixel steps and whole multi-line notches across paints.
+      const distance = Math.abs(deltaY);
+      const direction = Math.sign(deltaY);
+      const motionEnabled = smoothWheel === true && this.wheelMotion?.matches === true;
       const previous = this.wheelBuffer;
-      if (previous && (previous.workspaceId !== state.activeWorkspaceId || targetKey(previous.target) !== targetKey(target))) this.clearWheel();
-      // Keep reversals and unit changes in order, including at a column's edge.
-      else if (previous && (previous.deltaMode !== deltaMode || previous.direction !== Math.sign(deltaY) ||
-          previous.smooth !== smooth || !Number.isFinite(previous.deltaY + deltaY))) {
+      const sameTarget = previous != null && previous.workspaceId === workspaceId && targetKey(previous.target) === targetKey(target);
+      const smoothInput = (deltaMode === 0 && distance >= WHEEL_SMOOTH_MIN_PIXELS && distance <= Number.MAX_SAFE_INTEGER) ||
+        (deltaMode === 1 && Number.isSafeInteger(deltaY) && distance > 1);
+      // A fine same-direction input can join a running animation without
+      // applying the old remainder in one step.
+      const continuing = sameTarget && previous.smooth && previous.deltaMode === deltaMode && previous.direction === direction;
+      const smooth = motionEnabled && (smoothInput || continuing);
+      if (previous && (!continuing || !motionEnabled || !Number.isFinite(previous.deltaY + deltaY))) {
         this.clearWheel();
-        this.sendWheel(previous, previous.deltaY);
+        // Reverse an animation from the current position. Other changes still
+        // deliver queued input in order, including at a column's edge.
+        if (sameTarget && motionEnabled && (previous.deltaMode !== deltaMode || previous.direction === direction)) {
+          this.sendWheel(previous, previous.deltaY);
+        }
       }
-      const leading = !this.wheelBuffer;
+      if (!smooth) return this.sendWheel({ workspaceId, target, deltaMode }, deltaY);
+      if (this.wheelBuffer) {
+        this.wheelBuffer.deltaY += deltaY;
+        this.wheelBuffer.recipients = null;
+        if (smoothInput) this.wheelBuffer.remainingMs = WHEEL_SMOOTH_MS;
+        return true;
+      }
       const now = wheelTime();
-      if (leading) this.wheelBuffer = {
-        workspaceId: state.activeWorkspaceId, target: Array.isArray(target) ? [...target] : target,
-        deltaMode, direction: Math.sign(deltaY), deltaY: 0, smooth, lastPaint: now - 16, frame: null,
+      this.wheelBuffer = {
+        workspaceId, target: Array.isArray(target) ? [...target] : target,
+        deltaMode, direction, deltaY, smooth, lastPaint: now - WHEEL_FIRST_STEP_MS,
+        remainingMs: WHEEL_SMOOTH_MS + WHEEL_FIRST_STEP_MS, frame: null,
       };
-      const buffer = this.wheelBuffer;
-      buffer.deltaY += deltaY;
-      buffer.recipients = null;
-      buffer.until = now + WHEEL_SMOOTH_MS;
-      if (leading) this.flushWheel(true);
-      return true;
+      return this.flushWheel(now);
     }
 
-    flushWheel(leading = false) {
+    flushWheel(timestamp) {
       const buffer = this.wheelBuffer;
-      if (!buffer) return;
-      const now = wheelTime();
+      if (!buffer || !this.wheelMotion?.matches) { this.clearWheel(); return false; }
+      const now = Math.max(timestamp, buffer.lastPaint);
       let deltaY = buffer.deltaY;
-      if (buffer.smooth && this.wheelMotion?.matches && now < buffer.until) {
-        // Sample the same ease-out curve on 60 Hz and high-refresh displays.
-        const remaining = clamp((buffer.until - now) / (buffer.until - buffer.lastPaint));
-        deltaY = Math.sign(deltaY) * Math.ceil(Math.abs(deltaY) * (1 - remaining * remaining));
+      // Advance the ease-out by bounded display time so a delayed paint
+      // cannot release the full remaining distance in one jump.
+      const remainingMs = Math.max(0, buffer.remainingMs - Math.min(now - buffer.lastPaint, WHEEL_MAX_STEP_MS));
+      if (remainingMs > 0) {
+        const remaining = remainingMs / buffer.remainingMs;
+        const distance = Math.abs(deltaY);
+        deltaY = Math.sign(deltaY) * Math.min(distance, Math.ceil(distance * (1 - remaining * remaining)));
       }
+      buffer.remainingMs = remainingMs;
       buffer.deltaY -= deltaY;
       buffer.lastPaint = now;
-      if (leading || buffer.deltaY !== 0) {
-        buffer.frame = requestAnimationFrame(() => this.flushWheel());
+      if (buffer.deltaY !== 0) {
+        buffer.frame = requestAnimationFrame(time => this.flushWheel(wheelTime(time)));
       } else this.clearWheel();
-      this.sendWheel(buffer, deltaY);
+      return this.sendWheel(buffer, deltaY);
     }
 
     sendWheel(buffer, deltaY) {
-      if (deltaY === 0) return;
+      if (deltaY === 0) return false;
       const state = this.getState();
-      if (this.disposed || document.hidden || state.activeWorkspaceId !== buffer.workspaceId) return;
+      if (this.disposed || document.hidden || state.activeWorkspaceId !== buffer.workspaceId) return false;
       const candidates = new Map();
       for (const column of state.columns) {
         if (!readable(column) || state.columnComposing?.[column.id]) continue;
@@ -389,26 +416,35 @@
         if (!frame?.window || !trusted(frame.origin)) continue;
         const kind = this.columnKind(column.id, frame);
         const group = frameGroup(buffer.target, kind);
-        if (recipient && (recipient.frame.window !== frame.window || recipient.frame.origin !== frame.origin || recipient.group !== group)) continue;
-        if (matchesReadingTarget(column, buffer.target, kind)) candidates.set(column.id, { frame, group });
+        const wheelScope = kind === undefined ? undefined : this.contexts.get(column.id)?.wheelScope;
+        if (recipient && (recipient.frame.window !== frame.window || recipient.frame.origin !== frame.origin ||
+            recipient.group !== group || recipient.wheelScope !== wheelScope)) continue;
+        if (matchesReadingTarget(column, buffer.target, kind)) candidates.set(column.id, { frame, group, wheelScope });
       }
       if (buffer.smooth) buffer.recipients = candidates;
-      if (!candidates.size) return;
-      // Recheck current bounds because the rack may have moved since the last input.
-      const visible = this.getVisibleIds(candidates);
-      const now = Date.now();
-      for (const [columnId, { frame, group }] of candidates) {
-        if (!visible.has(columnId)) { candidates.delete(columnId); continue; }
-        if (!this.wheelActivity.has(columnId) || now - this.wheelActivity.get(columnId) >= 500) {
-          this.wheelActivity.set(columnId, now);
-          state.markColumnActivity?.(columnId);
+      if (candidates.size) {
+        // Recheck current bounds because the rack may have moved since the last input.
+        const visible = this.getVisibleIds(candidates);
+        const now = Date.now();
+        for (const [columnId, { frame, group, wheelScope }] of candidates) {
+          if (!visible.has(columnId)) { candidates.delete(columnId); continue; }
+          if (this.active && !this.active.cancelled) {
+            this.active.cancelledByWheel = true;
+            this.cancelMove();
+          }
+          if (!this.wheelActivity.has(columnId) || now - this.wheelActivity.get(columnId) >= 500) {
+            this.wheelActivity.set(columnId, now);
+            state.markColumnActivity?.(columnId);
+          }
+          forwardWheel(frame, {
+            columnId, mode: 'wheel',
+            deltaY, deltaMode: buffer.deltaMode,
+            ...(group ? { group } : {}),
+          }, wheelScope);
         }
-        forwardWheel(frame, {
-          columnId, mode: 'wheel',
-          deltaY, deltaMode: buffer.deltaMode,
-          ...(group ? { group } : {}),
-        });
       }
+      if (buffer.smooth && !candidates.size && this.wheelBuffer === buffer) this.clearWheel();
+      return candidates.size > 0;
     }
 
     clearWheel() {
@@ -485,6 +521,10 @@
 
     cancel() {
       this.clearWheel();
+      this.cancelMove();
+    }
+
+    cancelMove() {
       if (!this.active) return;
       this.active.cancelled = true;
       for (const pending of this.pending.values()) pending.finish({ status: 'skipped', reason: 'cancelled' });
@@ -502,11 +542,13 @@
 
   function installWheel(panel, onWheel) {
     const receive = event => {
+      const deltaMode = event.deltaMode ?? 0;
+      const deltaY = event.deltaY;
       if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey ||
-          Math.abs(event.deltaX || 0) > Math.abs(event.deltaY) ||
+          Math.abs(event.deltaX || 0) > Math.abs(deltaY) ||
           event.target.closest?.('label, select, input, textarea, [contenteditable="true"], [role="listbox"], [role="menu"]') ||
           panel.scrollHeight > panel.clientHeight + 1) return;
-      const action = { deltaY: event.deltaY, deltaMode: event.deltaMode ?? 0 };
+      const action = { deltaY, deltaMode };
       if (globalThis.YomikuiHomeScroll.isReadingAction({ mode: 'wheel', ...action }) && onWheel(action)) event.preventDefault();
     };
     panel.addEventListener('wheel', receive, { passive: false, capture: true });
@@ -713,7 +755,8 @@
     #yomikui-root{--yf-bluegray:#2c3e52;--yf-lavender:#45364f;--yf-sage:#2f453b;--yf-gray:#3a3b45}
     #yomikui-root[data-theme="dim"]{--yf-bluegray:#30475b;--yf-lavender:#453c56;--yf-sage:#344d46;--yf-gray:#3a424b}
     #yomikui-root[data-theme="light"]{--yf-bluegray:#e5eef8;--yf-lavender:#eee5f7;--yf-sage:#e1f0e8;--yf-gray:#e9eaef}
-    .yomikui-floating-panel{position:fixed;left:50%;top:50%;z-index:800;width:246px;max-width:calc(100vw - 16px);max-height:calc(100dvh - 16px);overflow:auto;border:1px solid color-mix(in oklab,var(--popover-foreground) 14%,transparent);border-radius:var(--radius);--yf-panel-background:color-mix(in oklab,var(--yf-surface-base) var(--yf-surface-opacity,100%),transparent);--yf-control-background:color-mix(in oklab,var(--popover-foreground) 7%,transparent);--yf-control-border:color-mix(in oklab,var(--popover-foreground) 10%,transparent);--yf-control-hover:color-mix(in oklab,var(--popover-foreground) 13%,transparent);--yf-control-active:color-mix(in oklab,var(--popover-foreground) 19%,transparent);--yf-muted-foreground:color-mix(in oklab,var(--popover-foreground) 68%,var(--yf-surface-base));background:var(--yf-panel-background);backdrop-filter:blur(12px) saturate(1.15);color:var(--popover-foreground);box-shadow:0 10px 28px rgba(0,0,0,.28),0 2px 6px rgba(0,0,0,.16),inset 0 1px 0 color-mix(in oklab,var(--popover-foreground) 9%,transparent);font-size:12px;line-height:1.35}
+    .yomikui-floating-panel{position:fixed;left:50%;top:50%;z-index:800;width:246px;max-width:calc(100vw - 16px);max-height:calc(100dvh - 16px);overflow:auto;border:1px solid color-mix(in oklab,var(--popover-foreground) 14%,transparent);border-radius:var(--radius);--yf-panel-background:color-mix(in oklab,var(--yf-surface-base) var(--yf-surface-opacity,100%),transparent);--yf-control-background:color-mix(in oklab,var(--popover-foreground) 7%,transparent);--yf-control-border:color-mix(in oklab,var(--popover-foreground) 10%,transparent);--yf-control-hover:color-mix(in oklab,var(--popover-foreground) 13%,transparent);--yf-control-active:color-mix(in oklab,var(--popover-foreground) 19%,transparent);--yf-muted-foreground:color-mix(in oklab,var(--popover-foreground) 68%,var(--yf-surface-base));background:var(--yf-panel-background);color:var(--popover-foreground);box-shadow:0 10px 28px rgba(0,0,0,.28),0 2px 6px rgba(0,0,0,.16),inset 0 1px 0 color-mix(in oklab,var(--popover-foreground) 9%,transparent);font-size:12px;line-height:1.35}
+    .yomikui-floating-panel[data-translucent]{backdrop-filter:blur(12px) saturate(1.15)}
     .yomikui-floating-panel *{box-sizing:border-box}
     .yomikui-floating-panel svg{flex-shrink:0}
     .yomikui-floating-panel .yf-header{display:flex;align-items:center;gap:2px;position:sticky;top:0;z-index:1;padding:5px 6px;border-bottom:1px solid color-mix(in oklab,var(--popover-foreground) 8%,transparent);background:color-mix(in oklab,var(--popover-foreground) 3%,transparent)}
@@ -733,8 +776,8 @@
     .yomikui-floating-panel .yf-selection-mode button{min-height:21px;padding:2px 7px;border-radius:5px;font-size:11px;font-weight:500;color:var(--yf-muted-foreground)}
     .yomikui-floating-panel .yf-selection-mode button[aria-pressed="true"]{background:color-mix(in oklab,var(--popover-foreground) 16%,transparent);color:var(--popover-foreground);font-weight:600;box-shadow:0 1px 2px rgba(0,0,0,.12)}
     .yomikui-floating-panel .yf-selection-mode button[aria-pressed="true"]:not(:disabled):hover{background:color-mix(in oklab,var(--popover-foreground) 21%,transparent);color:var(--popover-foreground)}
-    .yomikui-floating-panel .yf-hide-empty{display:inline-flex;align-items:center;gap:4px;min-height:24px;font-size:11px;color:var(--yf-muted-foreground);white-space:nowrap;cursor:pointer;user-select:none}
-    .yomikui-floating-panel .yf-hide-empty input{width:12px;height:12px;margin:0;accent-color:var(--primary);cursor:pointer}
+    .yomikui-floating-panel :is(.yf-hide-empty,.yf-smooth-wheel){display:inline-flex;align-items:center;gap:4px;min-height:24px;font-size:11px;color:var(--yf-muted-foreground);white-space:nowrap;cursor:pointer;user-select:none}
+    .yomikui-floating-panel :is(.yf-hide-empty,.yf-smooth-wheel) input{width:12px;height:12px;margin:0;accent-color:var(--primary);cursor:pointer}
     .yomikui-floating-panel .yf-targets{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px}
     .yomikui-floating-panel .yf-targets:not(:has(button:not([hidden]))){display:none}
     .yomikui-floating-panel .yf-target{justify-content:flex-start;gap:4px;min-height:26px;padding:3px 7px;border:1px solid var(--yf-control-border);border-radius:6px;background:var(--yf-control-background);font-size:11.5px;line-height:1.25}
@@ -776,7 +819,7 @@
     .yomikui-floating-panel .yf-refresh[aria-busy="true"]:not(:disabled):hover{background:var(--destructive);color:var(--destructive-foreground,#fff)}
     .yomikui-floating-panel .yf-refresh[aria-busy="true"] svg{animation:yomikui-floating-spin 1s linear infinite}
     @keyframes yomikui-floating-spin{to{transform:rotate(360deg)}}
-    @media(pointer:coarse){.yomikui-floating-panel button,.yomikui-floating-panel .yf-target,.yomikui-floating-panel .yf-selection-mode button,.yomikui-floating-panel .yf-hide-empty,.yomikui-floating-panel .yf-actions button{min-height:44px}.yomikui-floating-panel .yf-settings-toggle,.yomikui-floating-panel .yf-minimize{width:44px;height:44px;min-height:44px}.yomikui-floating-panel select{height:44px;font-size:16px}.yomikui-floating-panel .yf-transparency input{height:28px}}
+    @media(pointer:coarse){.yomikui-floating-panel button,.yomikui-floating-panel .yf-target,.yomikui-floating-panel .yf-selection-mode button,.yomikui-floating-panel :is(.yf-hide-empty,.yf-smooth-wheel),.yomikui-floating-panel .yf-actions button{min-height:44px}.yomikui-floating-panel .yf-settings-toggle,.yomikui-floating-panel .yf-minimize{width:44px;height:44px;min-height:44px}.yomikui-floating-panel select{height:44px;font-size:16px}.yomikui-floating-panel .yf-transparency input{height:28px}}
     @media(prefers-reduced-motion:reduce){.yomikui-floating-panel button,.yomikui-floating-panel select,.yomikui-floating-panel .yf-transparency input::-webkit-slider-thumb{transition:none}.yomikui-floating-panel .yf-refresh[aria-busy="true"] svg{animation:none}}
   `.replaceAll('.yomikui-floating-panel', '#yomikui-root .yomikui-floating-panel') + `
     #yomikui-root[data-theme="light"] .yomikui-floating-panel{box-shadow:0 8px 24px rgba(15,23,42,.14),0 1px 3px rgba(15,23,42,.08),inset 0 1px 0 rgba(255,255,255,.65)}
@@ -962,7 +1005,8 @@
     const refreshPlan = formatRefreshPlan(refreshTargets);
     const selected = !targetReady ? '読み込み中' : target.map(kind => GROUPS[kind]).join('・') || '対象未選択';
     const selectionVisible = selectedColumns.length > 0;
-    wheelRef.current = action => targetReady && selectionVisible && !busy && !positionRef.current?.drag && onWheel?.({ target, ...action }) === true;
+    wheelRef.current = action => targetReady && selectionVisible && !busy && !positionRef.current?.drag &&
+      onWheel?.({ target, ...action, smoothWheel: prefsRef.current.smoothWheel }) === true;
     const selectTarget = patch => {
       if (!targetReady || busy || reading.busy) return;
       onCancelWheel?.();
@@ -983,7 +1027,7 @@
     const refreshLabel = busy ? onCancelRefresh ? '中止' : '更新中' : lastAction === 'refresh' && isCooldownPhase ? dockFeedback : actionLabel;
     return jsx.jsxs('section', {
       ref: panelRef, className: 'yomikui-floating-panel', 'data-yomikui-home-refresh': '', 'aria-label': '閲覧・更新パネル', title: 'パネル上のホイール操作で選択中の列をスクロール',
-      translate: 'no', lang: 'ja',
+      translate: 'no', lang: 'ja', 'data-translucent': prefs.transparency > 0 || undefined,
       style: { '--yf-surface-base': prefs.color === 'theme' ? 'var(--popover)' : `var(--yf-${prefs.color})`, '--yf-surface-opacity': `${100 - prefs.transparency}%` },
       children: [
         jsx.jsxs('div', { className: 'yf-header', children: [
@@ -1046,6 +1090,15 @@
               jsx.jsx('span', { children: '透明度' }),
               jsx.jsx('input', { id: 'yomikui-panel-transparency', type: 'range', min: 0, max: 80, step: 5, value: prefs.transparency, 'aria-label': '背景の透明度', 'aria-valuetext': `${prefs.transparency}%`, onChange: event => updatePrefs({ transparency: Number(event.currentTarget.value) }) }),
               jsx.jsx('span', { className: 'yf-transparency-value', 'aria-hidden': true, children: `${prefs.transparency}%` }),
+            ] }),
+            jsx.jsxs('label', { className: 'yf-smooth-wheel', htmlFor: 'yomikui-panel-smooth-wheel', children: [
+              jsx.jsx('input', {
+                id: 'yomikui-panel-smooth-wheel', type: 'checkbox', checked: prefs.smoothWheel,
+                onChange: event => {
+                  onCancelWheel?.();
+                  updatePrefs({ smoothWheel: event.currentTarget.checked });
+                },
+              }), 'ホイールで滑らかにスクロール',
             ] }),
           ] }),
         ] }),

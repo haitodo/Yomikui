@@ -146,6 +146,52 @@ test('relative wheel scrolling converts line and page units and supports the roo
   assert.equal(moves.at(-1).top, 300);
 });
 
+test('wheel scroller resolution follows the nearest scrollable ancestor regardless of its current offset', () => {
+  const env = readingSetup();
+  const root = env.document.documentElement;
+  env.document.scrollingElement = root;
+  const post = env.document.querySelector('article');
+  const inner = env.document.getElementById('posts');
+  const outer = env.document.querySelector('[data-testid="primaryColumn"]');
+  const overflow = new Map([[inner, 'auto'], [outer, 'scroll']]);
+  env.window.getComputedStyle = element => ({ overflowY: overflow.get(element) ?? 'visible' });
+  for (const element of [inner, outer]) {
+    Object.defineProperties(element, { clientHeight: { value: 500 }, scrollHeight: { value: 2000 } });
+  }
+  inner.scrollTop = 0;
+  outer.scrollTop = 650;
+  assert.equal(env.api.findWheelScroller(post), inner);
+  overflow.set(inner, 'hidden');
+  assert.equal(env.api.findWheelScroller(post), outer);
+  overflow.set(outer, 'visible');
+  assert.equal(env.api.findWheelScroller(post), root);
+});
+
+test('wheel input distinguishes a body scroll container from overflow propagated to the viewport', async () => {
+  const env = readingSetup();
+  const { body, documentElement: root } = env.document;
+  env.document.scrollingElement = root;
+  Object.defineProperties(body, { clientHeight: { value: 500 }, scrollHeight: { value: 2000 } });
+  let rootOverflow = 'visible';
+  env.window.getComputedStyle = element => {
+    const overflow = element === body ? 'auto' : element === root ? rootOverflow : 'visible';
+    return { overflowX: overflow, overflowY: overflow };
+  };
+  const moves = [];
+  body.scrollBy = ({ top, behavior }) => moves.push(['body', top, behavior]);
+  env.window.scrollBy = ({ top, behavior }) => moves.push(['viewport', top, behavior]);
+  const wheel = () => env.api.navigate({
+    getSettings: () => env.settings, getScroller: () => body, getWheelScroller: env.api.findWheelScroller, mode: 'wheel', deltaY: 4,
+  });
+  assert.equal(wheel().status, 'moved');
+  assert.deepEqual(moves, [['viewport', 4, 'instant']]);
+
+  rootOverflow = 'hidden';
+  await env.clock.advance(150);
+  assert.equal(wheel().status, 'moved');
+  assert.deepEqual(moves, [['viewport', 4, 'instant'], ['body', 4, 'instant']]);
+});
+
 test('wheel bursts reuse the measured scroller while route, replacement, and draft checks stay live', async () => {
   const env = readingSetup();
   const moves = [];
@@ -167,10 +213,38 @@ test('wheel bursts reuse the measured scroller while route, replacement, and dra
   env.window.location.search = '?q=other';
   wheel();
   assert.equal(lookups, 3);
+  for (let index = 0; index < 3; index++) {
+    await env.clock.advance(90);
+    wheel();
+  }
+  assert.equal(lookups, 3, 'continuous input reuses the scroller beyond the original cache window');
   await env.clock.advance(150);
   wheel();
-  assert.equal(lookups, 4);
-  assert.deepEqual(moves, [4, 4, 4, 4, 4]);
+  assert.equal(lookups, 4, 'the first input after a pause resolves the scroller again');
+  assert.deepEqual(moves, [4, 4, 4, 4, 4, 4, 4, 4]);
+});
+
+test('a sustained wheel gesture eventually rechecks a scroller that stays connected', async () => {
+  const env = readingSetup();
+  const first = { isConnected: true, top: 0, scrollBy({ top }) { this.top += top; } };
+  const next = { ...first };
+  let candidate = first;
+  const getScroller = () => candidate;
+  const wheel = () => env.api.navigate({ getSettings: () => env.settings, getScroller, mode: 'wheel', deltaY: 4 });
+  wheel();
+  candidate = next;
+  for (let elapsed = 0; elapsed < 270; elapsed += 90) {
+    await env.clock.advance(90);
+    wheel();
+  }
+  assert.equal(first.top, 16);
+  assert.equal(next.top, 0);
+  for (let elapsed = 270; elapsed < 1350; elapsed += 90) {
+    await env.clock.advance(90);
+    wheel();
+  }
+  assert.ok(next.top > 0, 'a connected container does not stay cached indefinitely');
+  assert.equal(first.top + next.top, 64);
 });
 
 test('returning to the top after reading jumps directly without clicking X controls', () => {

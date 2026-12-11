@@ -811,6 +811,7 @@
   let pendingNavigationObserver = null;
   let pendingScrollFrame = null;
   let stopListScroll = null;
+  let correctScrollOnArrival = false;
   const pendingScrollTimers = new Set();
 
   function cancelPendingScrollTimers() {
@@ -933,6 +934,11 @@
 
   function cleanupPendingNavigation() {
     cleanupPendingArrival();
+    cancelInitialScroll();
+  }
+
+  function cancelInitialScroll() {
+    correctScrollOnArrival = false;
     cancelPendingScrollTimers();
     stopListScroll?.();
   }
@@ -975,7 +981,10 @@
     try { window.dispatchEvent(new PopStateEvent("popstate", { state: null })); } catch {}
 
     if (listKind) keepInitialListScrollAtTop(listSuffix);
-    else scheduleScrollToTop();
+    else {
+      correctScrollOnArrival = true;
+      scheduleScrollToTop();
+    }
 
     const idMatch = cleanPath.match(STATUS_ID_IN_PATH_RE);
     const tweetId = idMatch ? idMatch[1] : null;
@@ -1039,7 +1048,7 @@
       cleanupPendingArrival();
       if (listKind) {
         if (stopListScroll) resetScrollToTop({ includeListScroller: true });
-      } else {
+      } else if (correctScrollOnArrival) {
         cancelPendingScrollTimers();
         scheduleScrollToTop();
       }
@@ -1385,6 +1394,7 @@
     isFrameEnabled,
     resolveClickTarget,
     resetScrollToTop,
+    cancelInitialScroll,
     openInPlace,
     installFrame,
     SettingsControls,

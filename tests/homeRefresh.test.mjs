@@ -50,10 +50,18 @@ function setup(html = home(), { storage = new Map(), path = '/home' } = {}) {
   class MutationObserver {
     constructor(callback) {
       this.callback = callback;
-      this.inner = new dom.window.MutationObserver(callback);
+      this.inner = new dom.window.MutationObserver(records => {
+        // Linkedom delivers attribute records to childList-only observers.
+        const matching = records.filter(record => this.options[record.type]);
+        if (matching.length) callback(matching);
+      });
       observers.push(this);
     }
-    observe(...args) { this.connected = true; this.inner.observe(...args); }
+    observe(target, options) {
+      this.connected = true;
+      this.options = options;
+      this.inner.observe(target, options);
+    }
     disconnect() { this.connected = false; this.inner.disconnect(); }
     emit(records) { this.callback(records); }
   }
@@ -439,8 +447,9 @@ for (const banner of [null, '35件のポストを表示']) {
     const { pending } = await beginNative(env);
     await env.clock.advance(banner ? 200 : 800);
     assert.deepEqual(clone(await pending), { status: 'updated', method: banner ? 'new-posts' : 'tab' });
-    assert.deepEqual(clicks, [banner ? 'new-posts' : 'following']);
     assert.equal(env.scroller.scrollTop, 0, 'recommendation-only position preservation is not applied to Following');
+    await env.clock.advance(1300);
+    assert.deepEqual(clicks, [banner ? 'new-posts' : 'following']);
     assert.equal(env.clock.timers.size, 0);
   });
 }
@@ -519,14 +528,55 @@ test('floating Home refresh restores the top after the new-posts banner becomes 
   assert.equal(env.messages.at(-1).data.method, 'new-posts');
 });
 
+for (const [kind, update, render] of [
+  ['recommended', 'reused post', env => env.document.querySelector('#tweets a').setAttribute('href', '/author/status/202')],
+  ['recommended', 'replaced timeline', env => {
+    env.document.body.innerHTML = home();
+    env.document.getElementById('tweets').innerHTML = tweet('202');
+  }],
+  ['following', 'updated posts', env => { env.document.getElementById('tweets').innerHTML = tweet('202'); }],
+]) {
+  test(`floating ${kind} refresh stays at the top after X restores the old offset: ${update}`, async t => {
+    const env = homeFrameSetup(kind);
+    if (kind === 'following') env.settings.homeRefreshPosition = 'preserve';
+    let clicks = 0;
+    env.document.getElementById(kind).addEventListener('click', () => {
+      clicks++;
+      assert.equal(env.scroller.scrollTop, 0);
+      render(env);
+    });
+    const installed = env.api.installFrame(env.options);
+    t.after(() => installed.dispose());
+
+    env.send();
+    await settle(); await env.clock.advance(880);
+    assert.equal(env.messages.at(-1).data.status, 'updated');
+
+    // Native scroll restoration can follow the changed post and the result.
+    await env.clock.advance(100);
+    env.scroller.scrollTop = 800;
+    env.window.emit('scroll');
+    await env.clock.advance(160);
+    assert.equal(env.scroller.scrollTop, 0);
+    assert.equal(clicks, 1);
+  });
+}
+
 test('a late banner after the tab click is loaded once with time to confirm the new posts', async () => {
   const env = homeFrameSetup('recommended', { extra: '<div role="button" id="new-posts" hidden>Show new posts</div>' });
   const clicks = [], banner = env.document.getElementById('new-posts');
+  const tweets = env.document.getElementById('tweets');
+  const anchor = tweets.querySelector('article');
+  let anchorPosition = 800;
+  anchor.getBoundingClientRect = () => {
+    const top = anchorPosition - env.scroller.scrollTop;
+    return { top, bottom: top + 160 };
+  };
   env.settings.homeRefreshPosition = 'preserve';
   env.document.getElementById('recommended').addEventListener('click', () => clicks.push('tab'));
   banner.addEventListener('click', () => {
     clicks.push('banner');
-    env.clock.setTimeout(() => { env.document.getElementById('tweets').innerHTML = tweet('202') + tweet('101'); }, 1100);
+    env.clock.setTimeout(() => { tweets.insertAdjacentHTML('afterbegin', tweet('202')); }, 1100);
   });
   const installed = env.api.installFrame(env.options);
   env.send();
@@ -541,6 +591,14 @@ test('a late banner after the tab click is loaded once with time to confirm the 
   assert.equal(env.messages.at(-1).data.status, 'updated');
   assert.equal(env.messages.at(-1).data.method, 'new-posts');
   assert.equal(env.scroller.scrollTop, 800);
+  env.scroller.scrollTop = 300;
+  env.window.emit('scroll');
+  await env.clock.advance(160);
+  assert.equal(env.scroller.scrollTop, 800, 'opt-in position preservation still applies after a late native scroll');
+  anchorPosition = 1060;
+  anchor.before(env.document.createElement('div'));
+  await settle(); await env.clock.advance(160);
+  assert.equal(anchor.getBoundingClientRect().top, 0, 'a child-list change can shift the anchor without a scroll or resize event');
   assert.equal(env.document.querySelector('[data-yomikui-refresh-boundary]')?.getAttribute('data-yomikui-refresh-boundary'), '101');
   assert.deepEqual(clicks, ['tab', 'banner']);
   installed.dispose();
@@ -591,7 +649,7 @@ test('a skipped or cancelled refresh preserves the previous landmark', async () 
   installed.dispose();
 });
 
-test('the Home reload keeps the selected tab and marks the post at the top before reloading', async () => {
+test('the Home reload remembers the selected tab and its landmark and stays at the top', async t => {
   const env = homeFrameSetup('following');
   env.options.getTweetCount = () => 100;
   let reportedTab = null;
@@ -606,6 +664,7 @@ test('the Home reload keeps the selected tab and marks the post at the top befor
   const reload = env.window.location.reload;
   env.window.location.reload = () => { assert.equal(reportedTab, 'following'); reload(); };
   const installed = env.api.installFrame(env.options);
+  t.after(() => installed.dispose());
   assert.equal(env.reloads.length, 0);
   env.send({ reload: true });
   await settle(); await env.clock.advance(200);
@@ -617,6 +676,10 @@ test('the Home reload keeps the selected tab and marks the post at the top befor
   const replacement = homeFrameSetup('following', { selected: 'recommended', storage: env.storage });
   replacement.clock.now = env.clock.now;
   const resumed = replacement.api.installFrame(replacement.options);
+  t.after(() => {
+    resumed.dispose();
+    assert.equal(replacement.clock.timers.size, 0);
+  });
   await settle(); await replacement.clock.advance(80);
   assert.equal(replacement.document.querySelector('.yomikui-refresh-boundary'), null);
   replacement.document.getElementById('tabs').innerHTML = tabs('following');
@@ -625,9 +688,38 @@ test('the Home reload keeps the selected tab and marks the post at the top befor
   assert.equal(replacement.messages.at(-1).data.status, 'reloaded');
   assert.equal(replacement.document.querySelector('[data-yomikui-refresh-boundary]')?.getAttribute('data-yomikui-refresh-boundary'), '101');
   assert.equal(replacement.storage.has(reloadKey), false);
+  replacement.scroller.scrollTop = 800;
+  replacement.window.emit('scroll');
+  await replacement.clock.advance(160);
+  assert.equal(replacement.scroller.scrollTop, 0, 'a delayed restore must still leave the reloaded tab at its top');
+
+  replacement.window.emit('wheel', { deltaY: 400 });
+  replacement.scroller.scrollTop = 400;
+  replacement.window.emit('scroll');
+  await replacement.clock.advance(1500);
+  assert.equal(replacement.scroller.scrollTop, 400, 'reading input ends post-reload scroll correction');
   assert.equal(replacement.reloads.length, 0);
-  resumed.dispose(); installed.dispose();
-  assert.equal(replacement.clock.timers.size, 0);
+});
+
+test('reading during Home reload cancels scroll correction while the original tab is still loading', async t => {
+  const env = homeFrameSetup('following', { selected: 'recommended' });
+  env.storage.set(reloadKey, JSON.stringify({
+    id: 'reload1', kind: 'following', path: '/home', origin: 'https://x.com', started: 0,
+  }));
+  const installed = env.api.installFrame(env.options);
+  t.after(() => installed.dispose());
+  await settle();
+  assert.ok(!env.messages.some(message => message.data.type === P + 'result'));
+
+  env.window.emit('wheel', { deltaY: 400 });
+  env.scroller.scrollTop = 400;
+  env.document.getElementById('tabs').innerHTML = tabs('following');
+  env.document.getElementById('tweets').innerHTML = tweet('303');
+  await settle(); await env.clock.advance(160);
+
+  assert.equal(env.messages.at(-1).data.status, 'reloaded');
+  assert.equal(env.scroller.scrollTop, 400);
+  assert.equal(env.storage.has(reloadKey), false);
 });
 
 for (const kind of ['recommended', 'following']) {
@@ -947,6 +1039,8 @@ test('an empty search result is a completed reload, including the default Top ta
   await settle();
   assert.equal(env.messages.at(-1).data.status, 'reloaded');
   assert.equal(env.reloads.length, 0);
+  assert.equal(env.scroller.scrollTop, 0);
+  await env.clock.advance(1300);
   assert.equal(env.clock.timers.size, 0);
   installed.dispose();
 });
@@ -1149,9 +1243,24 @@ function readingFrameSetup() {
   const post = env.document.querySelector('article');
   post.getBoundingClientRect = () => ({ top: 1000 - env.scroller.scrollTop, height: 180, bottom: 1180 - env.scroller.scrollTop });
   const installed = env.api.installFrame(env.options);
-  env.send = (data, event = {}) => env.window.emit('message', {
-    source: env.window.parent, origin: 'https://x.com', data: { columnId: 'column1', requestId: 'read1', ...data }, ...event,
+  const deliver = (data, event = {}) => env.window.emit('message', {
+    source: env.window.parent, origin: 'https://x.com',
+    data: { columnId: 'column1', requestId: 'read1', ...data }, ...event,
   });
+  let wheelScope;
+  env.reportWheelScope = () => {
+    deliver({ type: P + 'describe' });
+    const reply = env.messages.pop().data;
+    assert.equal(reply.type, P + 'context');
+    wheelScope = reply.wheelScope;
+    return wheelScope;
+  };
+  env.send = (data, event) => {
+    if (data.type === P + 'scroll') {
+      wheelScope ??= env.reportWheelScope();
+      deliver({ sentAt: env.clock.now, wheelScope, ...data }, event);
+    } else deliver(data, event);
+  };
   return { ...env, installed };
 }
 
@@ -1214,8 +1323,80 @@ test('continuous wheel messages validate the sender, amount and current group an
   env.send({ type: 'yomikui-column-visibility', visible: false });
   env.send({ ...data, group: 'following', requestId: 'hidden' });
   assert.equal(env.scroller.scrollTop, 1020);
-  assert.equal(env.messages.length, 0);
+  assert.deepEqual(env.messages.map(({ data: message }) => [message.type, message.kind]), [[P + 'context', null]]);
   assert.equal(clicks, 0);
+  env.installed.dispose();
+});
+
+test('queued cross-origin wheel messages expire and cannot move a replacement frame', async () => {
+  const env = readingFrameSetup();
+  env.window.location.origin = 'https://twitter.com';
+  const wheel = (requestId, sentAt, wheelScope) => env.send({ type: P + 'scroll', mode: 'wheel', deltaY: 120, requestId, sentAt, wheelScope });
+  const originalScope = env.reportWheelScope();
+  assert.ok(originalScope);
+  await env.clock.advance(500);
+  for (const [requestId, sentAt] of [['old', 380], ['missing', undefined], ['future', 501]]) {
+    wheel(requestId, sentAt, originalScope);
+    assert.equal(env.scroller.scrollTop, 800, requestId);
+  }
+  wheel('missing-scope', 500, undefined);
+  assert.equal(env.scroller.scrollTop, 800);
+  wheel('fresh', 470, originalScope);
+  assert.equal(env.scroller.scrollTop, 920);
+
+  env.installed.dispose();
+  await env.clock.advance(80);
+  const replacement = env.api.installFrame(env.options);
+  const replacementScope = env.reportWheelScope();
+  assert.ok(replacementScope && replacementScope !== originalScope);
+  wheel('previous-document', 580, originalScope);
+  assert.equal(env.scroller.scrollTop, 920);
+  wheel('fresh-document', 580, replacementScope);
+  assert.equal(env.scroller.scrollTop, 1040);
+  assert.equal(env.messages.length, 0);
+  replacement.dispose();
+});
+
+test('a search navigation publishes a new wheel scope without another parent probe', () => {
+  const env = readingFrameSetup();
+  env.settings.columnType = 'search';
+  env.window.navigation = new Events();
+  Object.assign(env.window.location, { pathname: '/search', search: '?q=one' });
+  const originalScope = env.reportWheelScope();
+  assert.ok(originalScope);
+  assert.equal(env.reportWheelScope(), originalScope);
+
+  env.window.location.search = '?q=two';
+  env.window.navigation.emit('currententrychange');
+  env.clock.frame(16);
+  const { type, kind, wheelScope } = env.messages.at(-1).data;
+  assert.equal(type, P + 'context');
+  assert.equal(kind, 'search');
+  assert.notEqual(wheelScope, originalScope);
+
+  const action = { type: P + 'scroll', mode: 'wheel', deltaY: 120, group: 'search' };
+  env.send({ ...action, requestId: 'previous-query', wheelScope: originalScope });
+  assert.equal(env.scroller.scrollTop, 800);
+  env.send({ ...action, requestId: 'current-query', wheelScope });
+  assert.equal(env.scroller.scrollTop, 920);
+  env.installed.dispose();
+});
+
+test('only accepted wheel input cancels pending extension scrolls', async () => {
+  const env = readingFrameSetup();
+  const timers = [env.clock.setTimeout(() => { env.scroller.scrollTop = 0; }, 500),
+    env.clock.setTimeout(() => { env.scroller.scrollTop = 200; }, 500)];
+  const cancellations = [];
+  env.options.cancelPendingScrollTop = () => { cancellations.push('top'); env.clock.clearTimeout(timers[0]); };
+  env.context.YomikuiTweetRouting = { cancelInitialScroll() { cancellations.push('post'); env.clock.clearTimeout(timers[1]); } };
+  const action = { columnId: 'column1', mode: 'wheel', deltaY: 120 };
+  env.api.scrollFrame(env.window.parent, { ...action, group: 'following' });
+  assert.deepEqual(cancellations, []);
+  env.api.scrollFrame(env.window.parent, { ...action, group: 'recommended' });
+  assert.equal(env.scroller.scrollTop, 920);
+  await env.clock.advance(500);
+  assert.equal(env.scroller.scrollTop, 920);
+  assert.deepEqual(cancellations.sort(), ['post', 'top']);
   env.installed.dispose();
 });
 
@@ -1380,10 +1561,12 @@ test('reading cannot interrupt a native refresh but cancels its remaining scroll
   await settle();
   await env.clock.advance(800);
   assert.equal(env.messages.at(-1).data.status, 'updated');
-  env.send({ type: P + 'scroll', mode: 'wheel', deltaY: 480 });
-  assert.equal(env.scroller.scrollTop, 480);
+  env.scroller.scrollTop = 60;
+  env.window.emit('scroll'); // X has restored an offset and queued a position correction.
+  env.api.scrollFrame(env.window.parent, { columnId: 'column1', mode: 'wheel', deltaY: 480 });
+  assert.equal(env.scroller.scrollTop, 540);
   await env.clock.advance(6500);
-  assert.equal(env.scroller.scrollTop, 480, 'the refresh tracker must not snap a reading action back to the top');
+  assert.equal(env.scroller.scrollTop, 540, 'the refresh tracker must not snap a reading action back to the top');
   env.installed.dispose();
   assert.equal(env.clock.timers.size, 0);
 });
@@ -1827,22 +2010,37 @@ test('the shipped dashboard renders one floating control and keeps its target fr
   assert.equal(typeof column.props.onHighTweetLoadChange, 'function');
 });
 
-test('the shipped native initializer installs the refresher with the actual column accessors', () => {
+test('the shipped native initializer uses the list scroller and cancels its pending top reset on wheel input', async () => {
   const env = setup();
   const bundle = readFileSync(new URL('../contentIframe.js', import.meta.url), 'utf8');
-  const start = bundle.indexOf('function startNativeHomeRefresh()');
+  const start = bundle.indexOf('let pendingColumnTop = null;');
   const end = bundle.indexOf('function EO(', start);
   assert.ok(start > 0 && end > start);
   Object.assign(env.context, { je: env.settings, _Q: () => env.scroller, Uh: 'https://x.com', ln: 'column1', frameMaintenance: { count: 200 }, ru: null });
+  const topResets = [];
+  env.scroller.scrollTo = options => topResets.push(clone(options));
+  const timeline = env.document.getElementById('tweets');
+  Object.defineProperties(timeline, { clientHeight: { value: 500 }, scrollHeight: { value: 2000 } });
+  timeline.scrollTop = 0;
+  timeline.scrollBy = ({ top }) => { timeline.scrollTop += top; };
+  env.window.getComputedStyle = element => ({ overflowY: element === timeline ? 'auto' : 'visible' });
   vm.runInContext(bundle.slice(start, end) + 'startNativeHomeRefresh();', env.context);
   env.window.emit('message', { source: env.window.parent, origin: 'https://x.com', data: { type: P + 'probe', columnId: 'column1', requestId: 'probe' } });
   assert.equal(env.messages.at(-1).data.type, P + 'ready');
   assert.match(bundle, /HO\(\),startFrameMaintenance\(\),startNativeHomeRefresh\(\)/);
+
+  vm.runInContext('kQ();', env.context);
+  assert.equal(env.api.scrollFrame(env.window.parent, { columnId: 'column1', mode: 'wheel', deltaY: 120 }), true);
+  assert.equal(timeline.scrollTop, 120);
+  assert.deepEqual(topResets, [{ top: 0, behavior: 'smooth' }, { top: 800, behavior: 'instant' }]);
+  await env.clock.advance(500);
+  assert.equal(timeline.scrollTop, 120);
+  assert.equal(env.scroller.scrollTop, 800);
 });
 
 test('the shipped initializer rechecks a Home reload request against the current count at 99 and 100 posts', async () => {
   const bundle = readFileSync(new URL('../contentIframe.js', import.meta.url), 'utf8');
-  const start = bundle.indexOf('function startNativeHomeRefresh()');
+  const start = bundle.indexOf('let pendingColumnTop = null;');
   const end = bundle.indexOf('function EO(', start);
   for (const count of [99, 100]) {
     const env = homeFrameSetup();

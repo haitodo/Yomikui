@@ -47,13 +47,16 @@ function readingSetup({ quiet = false, origins = {}, smoothMotion = false } = {}
   const visible = new Set(['one', 'two', 'live', 'history', 'following']);
   const frames = new Map(), messages = [], views = [], activity = [];
   const kinds = new Map(columns.map(column => [column.id, column.type === 'following' ? 'following' : 'recommended']));
+  const wheelScopes = new Map(columns.map(column => [column.id, `scope-${column.id}`]));
   const contextRequests = [], contextViews = [];
   state.markColumnActivity = id => activity.push(id);
   for (const column of columns) {
     const frame = { postMessage(data, origin) {
       if (data.type === PREFIX + 'describe') {
         contextRequests.push(column.id);
-        env.window.emit('message', { source: frame, origin, data: { type: PREFIX + 'context', columnId: column.id, kind: kinds.get(column.id) } });
+        env.window.emit('message', { source: frame, origin, data: {
+          type: PREFIX + 'context', columnId: column.id, kind: kinds.get(column.id), wheelScope: wheelScopes.get(column.id),
+        } });
         return;
       }
       messages.push({ ...clone(data), origin });
@@ -70,38 +73,32 @@ function readingSetup({ quiet = false, origins = {}, smoothMotion = false } = {}
     onChange: view => views.push(clone(view)),
     onContext: value => contextViews.push(clone(value)),
   });
-  const report = (id, kind) => {
+  const report = (id, kind, wheelScope = wheelScopes.get(id)) => {
     kinds.set(id, kind);
-    env.window.emit('message', { source: frames.get(id), origin: origins[id] ?? 'https://x.com', data: { type: PREFIX + 'context', columnId: id, kind } });
+    wheelScopes.set(id, wheelScope);
+    env.window.emit('message', { source: frames.get(id), origin: origins[id] ?? 'https://x.com', data: { type: PREFIX + 'context', columnId: id, kind, wheelScope } });
   };
   return { ...env, state, visible, frames, messages, views, activity, controller, kinds, contextRequests, contextViews, report, motion };
 }
 
-test('wheel input starts before the next paint and coalesces only additional input without cooldowns or UI updates', async () => {
+test('unanimated wheel input reaches all selected visible columns without cooldowns or UI updates', async () => {
   const env = readingSetup();
-  assert.equal(env.controller.wheel({ target: 'group:recommended', deltaY: 10.25 }), true);
-  assert.deepEqual(env.messages.map(message => [message.columnId, message.deltaY]), [['one', 10.25], ['two', 10.25]], 'the first movement does not depend on an animation callback');
-  env.controller.wheel({ target: 'group:recommended', deltaY: 9.5 });
-  env.controller.wheel({ target: 'group:recommended', deltaY: 5.25 });
-  assert.equal(env.messages.length, 2);
-  assert.equal(env.clock.frames.size, 1);
-  env.clock.frame(16);
-  assert.deepEqual(env.messages.slice(2).map(message => [message.columnId, message.deltaY, message.group]), [['one', 14.75, 'recommended'], ['two', 14.75, 'recommended']]);
+  for (const deltaY of [10.25, 9.5, 5.25, 5]) {
+    assert.equal(env.controller.wheel({ target: 'group:recommended', deltaY }), true);
+    assert.deepEqual(env.messages.slice(-2).map(message => [message.columnId, message.deltaY, message.group]),
+      [['one', deltaY, 'recommended'], ['two', deltaY, 'recommended']]);
+  }
   assert.ok(env.messages.every(message => message.type === PREFIX + 'scroll' && message.deltaMode === 0));
   assert.equal(env.views.length, 0, 'scrolling does not rerender or move the panel under the pointer');
-  env.controller.wheel({ target: 'group:recommended', deltaY: 5 });
-  assert.equal(env.messages.length, 6, 'input after a paint also starts immediately');
-  env.clock.frame(16);
-  assert.equal(env.messages.length, 6, 'a drained batch is not replayed');
   assert.deepEqual(env.activity, ['one', 'two'], 'activity updates are throttled');
   await env.clock.advance(10000);
-  assert.equal(env.messages.length, 6);
+  assert.equal(env.messages.length, 8);
   assert.equal(env.clock.frames.size, 0);
   assert.equal(env.clock.timers.size, 0);
   env.controller.dispose();
 });
 
-test('one wheel gesture can scroll a same-origin column directly and a cross-origin column by message', () => {
+test('one wheel gesture can scroll a same-origin column directly and a cross-origin column by message', async () => {
   const env = readingSetup({ origins: { two: 'https://twitter.com' } });
   const direct = [];
   env.frames.get('one').YomikuiHomeRefresh = { scrollFrame(source, action) {
@@ -114,33 +111,147 @@ test('one wheel gesture can scroll a same-origin column directly and a cross-ori
   const send = deltaY => env.controller.wheel({ target: ['recommended'], deltaY });
   assert.equal(send(72), true);
   assert.deepEqual(direct, [{ columnId: 'one', mode: 'wheel', deltaY: 72, deltaMode: 0, group: 'recommended' }]);
-  assert.deepEqual(env.messages.map(({ columnId, deltaY, origin }) => [columnId, deltaY, origin]), [['two', 72, 'https://twitter.com']]);
+  assert.deepEqual(env.messages.map(({ columnId, deltaY, origin, sentAt, wheelScope }) => [columnId, deltaY, origin, sentAt, wheelScope]),
+    [['two', 72, 'https://twitter.com', 0, 'scope-two']]);
   assert.equal(crossOriginProbes, 0);
+  await env.clock.advance(8);
   send(24);
-  assert.equal(direct.length, 1);
-  env.clock.frame(16);
+  assert.equal(direct.length, 2);
   assert.equal(direct.at(-1).deltaY, 24);
   assert.equal(env.messages.at(-1).deltaY, 24);
+  assert.equal(env.messages.at(-1).sentAt, 8);
+  env.controller.dispose();
+});
+
+test('smooth scrolling off sends each wheel delta immediately in input order with no pending paint', () => {
+  const env = readingSetup({ smoothMotion: true });
+  const direct = [];
+  env.frames.get('one').YomikuiHomeRefresh = { scrollFrame(source, { deltaY, deltaMode }) {
+    direct.push([deltaY, deltaMode]);
+    return true;
+  } };
+  const inputs = [[120, 0], [30.25, 0], [-7.5, 0], [-.25, 0], [1, 1]];
+  for (const [index, [deltaY, deltaMode]] of inputs.entries()) {
+    assert.equal(env.controller.wheel({ target: 'one', deltaY, deltaMode, smoothWheel: false }), true);
+    assert.deepEqual(direct, inputs.slice(0, index + 1));
+  }
+  assert.equal(env.clock.frames.size, 0);
+  env.clock.frame(250);
+  assert.deepEqual(direct, inputs);
   env.controller.dispose();
 });
 
 test('large notches start immediately and distribute the full distance across paints at different refresh rates', () => {
   for (const frameTime of [8, 16, 32]) {
     const env = readingSetup({ smoothMotion: true });
-    const wheel = deltaY => env.controller.wheel({ target: 'one', deltaY });
+    const wheel = deltaY => env.controller.wheel({ target: 'one', deltaY, smoothWheel: true });
+    const distance = () => env.messages.reduce((total, message) => total + message.deltaY, 0);
     wheel(120);
     assert.equal(env.messages.length, 1);
     assert.ok(env.messages[0].deltaY > 0 && env.messages[0].deltaY < 120);
     wheel(120);
     assert.equal(env.clock.frames.size, 1);
-    for (let elapsed = 0; elapsed < 80; elapsed += frameTime) env.clock.frame(frameTime);
+    while (env.clock.now < 80) env.clock.frame(frameTime);
+    assert.ok(distance() < 240, 'smoothing continues beyond the previous 80 ms animation');
+    while (env.clock.now < 160) env.clock.frame(frameTime);
     const steps = env.messages.map(message => message.deltaY);
     assert.ok(steps.length > 2 && steps.every(step => step > 0 && Number.isInteger(step)));
-    assert.equal(steps.reduce((sum, step) => sum + step, 0), 240);
+    assert.equal(distance(), 240);
     assert.deepEqual(env.activity, ['one']);
     assert.equal(env.clock.frames.size, 0);
     wheel(2.75);
     assert.equal(env.messages.at(-1).deltaY, 2.75);
+    env.controller.dispose();
+  }
+});
+
+test('smooth scrolling distributes medium fractional deltas and the off setting applies them immediately', () => {
+  for (const deltaY of [52.25, -52.25]) {
+    const env = readingSetup({ smoothMotion: true });
+    const wheel = smoothWheel => env.controller.wheel({ target: 'one', deltaY, smoothWheel });
+    assert.equal(wheel(false), true);
+    assert.deepEqual(env.messages.map(message => message.deltaY), [deltaY]);
+    env.clock.frame(160);
+    assert.equal(env.messages.length, 1);
+    env.messages.length = 0;
+
+    assert.equal(wheel(true), true);
+    assert.equal(env.messages.length, 1);
+    assert.ok(Math.abs(env.messages[0].deltaY) < Math.abs(deltaY));
+    while (env.clock.now < 320) env.clock.frame(16);
+    const steps = env.messages.map(message => message.deltaY);
+    assert.ok(steps.length > 1 && steps.every(step => Math.sign(step) === Math.sign(deltaY)));
+    assert.equal(steps.reduce((total, step) => total + step, 0), deltaY);
+    assert.equal(env.clock.frames.size, 0);
+    env.controller.dispose();
+  }
+});
+
+test('fine input in the same direction joins an active smooth scroll without a jump', () => {
+  const env = readingSetup({ smoothMotion: true });
+  const wheel = deltaY => env.controller.wheel({ target: 'one', deltaY, smoothWheel: true });
+  const distance = () => env.messages.reduce((total, message) => total + message.deltaY, 0);
+  wheel(120);
+  env.clock.frame(16);
+  const beforeFineInput = distance();
+  assert.ok(beforeFineInput > 0 && beforeFineInput < 120);
+
+  wheel(4);
+  wheel(2.75);
+  assert.equal(distance(), beforeFineInput, 'fine input does not flush the undrawn distance');
+  env.clock.frame(16);
+  assert.ok(distance() > beforeFineInput && distance() < 126.75);
+  for (let elapsed = 0; elapsed < 160; elapsed += 16) env.clock.frame(16);
+  assert.equal(distance(), 126.75);
+  assert.equal(env.clock.frames.size, 0);
+  env.controller.dispose();
+});
+
+test('smooth scrolling resumes over several paints after a missed frame', () => {
+  const env = readingSetup({ smoothMotion: true });
+  const distance = () => env.messages.reduce((total, message) => total + message.deltaY, 0);
+  let callbackDelay = 0;
+  env.context.performance = { now: () => env.clock.now + callbackDelay };
+  env.controller.wheel({ target: 'one', deltaY: 120, smoothWheel: true });
+  env.clock.frame(16);
+  const regularStep = env.messages.at(-1).deltaY;
+
+  callbackDelay = 32;
+  env.clock.frame(16);
+  assert.ok(env.messages.at(-1).deltaY <= regularStep, 'time spent in other callbacks does not change the paint timestamp');
+  callbackDelay = 0;
+  const beforeGap = distance();
+  const lastStep = env.messages.at(-1).deltaY;
+
+  env.clock.frame(192);
+  assert.ok(distance() > beforeGap && distance() < 120);
+  assert.ok(env.messages.at(-1).deltaY <= 2 * lastStep, 'a delayed paint moves at most about two regular paints');
+  for (let elapsed = 0; elapsed < 160; elapsed += 16) env.clock.frame(16);
+  assert.equal(distance(), 120);
+  assert.equal(env.clock.frames.size, 0);
+  env.controller.dispose();
+});
+
+test('a smooth scroll reverses immediately and drops pending movement in the old direction', () => {
+  for (const reversedDelta of [-5, -120]) {
+    const env = readingSetup({ smoothMotion: true });
+    const wheel = deltaY => env.controller.wheel({ target: 'one', deltaY, smoothWheel: true });
+    wheel(120);
+    env.clock.frame(16);
+    const sentBeforeReverse = env.messages.length;
+    const distanceBeforeReverse = env.messages.reduce((total, message) => total + message.deltaY, 0);
+    assert.ok(distanceBeforeReverse > 0 && distanceBeforeReverse < 120);
+
+    wheel(reversedDelta);
+    const immediate = env.messages.slice(sentBeforeReverse).map(message => message.deltaY);
+    assert.equal(immediate.length, 1);
+    assert.ok(immediate[0] < 0);
+    if (reversedDelta === -5) assert.equal(immediate[0], reversedDelta);
+    for (let elapsed = 0; elapsed < 160; elapsed += 16) env.clock.frame(16);
+    const steps = env.messages.slice(sentBeforeReverse).map(message => message.deltaY);
+    assert.ok(steps.every(step => step < 0));
+    assert.equal(steps.reduce((total, step) => total + step, 0), reversedDelta);
+    assert.equal(env.clock.frames.size, 0);
     env.controller.dispose();
   }
 });
@@ -153,8 +264,10 @@ test('wheel motion respects reduced motion, unit changes, and cancellation befor
   assert.equal(env.messages.filter(message => message.deltaMode === 0).reduce((sum, step) => sum + step.deltaY, 0), -120);
   assert.equal(env.messages.at(-1).deltaY, 1);
   env.motion.matches = false;
+  const sentBeforeReducedMotion = env.messages.length;
   env.clock.frame(8);
-  assert.equal(env.messages.at(-1).deltaY, 2);
+  assert.equal(env.messages.length, sentBeforeReducedMotion, 'enabling reduced motion drops the undrawn tail');
+  assert.equal(env.clock.frames.size, 0);
   wheel(120);
   assert.equal(env.messages.at(-1).deltaY, 120);
   env.motion.matches = true;
@@ -164,6 +277,20 @@ test('wheel motion respects reduced motion, unit changes, and cancellation befor
   env.clock.frame(80);
   assert.equal(env.messages.length, sent);
   assert.equal(env.clock.frames.size, 0);
+  env.controller.dispose();
+});
+
+test('a smooth scroll tail cannot cross into a different page in the same frame', () => {
+  const env = readingSetup({ smoothMotion: true });
+  const wheel = () => env.controller.wheel({ target: 'one', deltaY: 120 });
+  wheel();
+  assert.equal(env.messages.length, 1);
+  env.report('one', 'recommended', 'replacement-page');
+  env.clock.frame(16);
+  assert.equal(env.messages.length, 1);
+  assert.equal(env.clock.frames.size, 0);
+  wheel();
+  assert.equal(env.messages.at(-1).wheelScope, 'replacement-page');
   env.controller.dispose();
 });
 
@@ -179,8 +306,9 @@ test('the remainder of a notch stays with its original visible frames', () => {
   const oldFrame = env.frames.get('one');
   env.frames.set('one', { postMessage: oldFrame.postMessage });
   env.report('one', 'recommended');
-  env.clock.frame(80);
+  env.clock.frame(16);
   assert.equal(env.messages.length, 2);
+  assert.equal(env.clock.frames.size, 0, 'the animation ends when none of its original recipients remain');
   wheel();
   assert.deepEqual(env.messages.slice(2).map(message => message.columnId), ['one', 'two']);
   env.controller.dispose();
@@ -195,11 +323,14 @@ test('wheel reversals and unit changes retain their order, and a new target disc
   env.controller.wheel({ target: 'one', deltaY: 3, deltaMode: 1 });
   env.clock.frame(16);
   assert.deepEqual(env.messages.map(message => [message.deltaY, message.deltaMode]), [[100, 0], [10, 0], [-20, 0], [-5, 0], [3, 1]]);
+  env.motion.matches = true;
   env.controller.wheel({ target: 'one', deltaY: 200 });
   env.controller.wheel({ target: 'one', deltaY: 30 });
   env.controller.wheel({ target: 'two', deltaY: 40 });
   env.clock.frame(16);
-  assert.deepEqual(env.messages.slice(5).map(message => [message.columnId, message.deltaY]), [['one', 200], ['two', 40]]);
+  assert.deepEqual(env.messages.slice(5).map(message => message.columnId), ['one', 'two']);
+  assert.ok(env.messages[5].deltaY > 0 && env.messages[5].deltaY < 200);
+  assert.equal(env.messages[6].deltaY, 40);
   env.controller.dispose();
 });
 
@@ -222,7 +353,7 @@ test('multiple groups form a unique visible union for reading and wheel input wi
 });
 
 test('wheel batches recheck visibility and drafts and skip unmounted columns', () => {
-  const env = readingSetup();
+  const env = readingSetup({ smoothMotion: true });
   env.visible.delete('one');
   env.state.columnComposing.two = true;
   env.controller.wheel({ target: 'all', deltaY: 120 });
@@ -234,7 +365,7 @@ test('wheel batches recheck visibility and drafts and skip unmounted columns', (
   env.controller.dispose();
 });
 
-test('wheel measures only its candidates and follows the current rack position when a batch flushes', () => {
+test('unanimated wheel input measures only its candidates at input time and cannot move a newly visible column later', () => {
   const env = readingSetup();
   const rack = env.document.createElement('div');
   rack.className = 'rd-rack';
@@ -254,19 +385,23 @@ test('wheel measures only its candidates and follows the current rack position w
   env.document.body.appendChild(rack);
   env.controller.getVisibleIds = env.api.visibleColumnIds;
 
-  env.controller.wheel({ target: ['recommended'], deltaY: 20 });
-  env.controller.wheel({ target: ['recommended'], deltaY: 40 });
+  const wheel = deltaY => env.controller.wheel({ target: ['recommended'], deltaY, smoothWheel: false });
+  wheel(20);
+  wheel(40);
   scrollLeft = 300;
-  env.clock.frame(16);
+  env.clock.frame(250);
 
   assert.deepEqual(measured, ['one', 'two', 'one', 'two']);
-  assert.deepEqual(env.messages.map(({ columnId, deltaY }) => [columnId, deltaY]), [['one', 20], ['two', 40]]);
+  assert.deepEqual(env.messages.map(({ columnId, deltaY }) => [columnId, deltaY]), [['one', 20], ['one', 40]]);
+  wheel(-6.5);
+  assert.equal(env.messages.at(-1).columnId, 'two');
+  assert.equal(env.messages.at(-1).deltaY, -6.5);
   env.controller.dispose();
 });
 
 test('queued wheel input is cancelled on workspace changes, hiding, pagehide and disposal', () => {
   for (const cause of ['workspace', 'hidden', 'pagehide', 'dispose']) {
-    const env = readingSetup();
+    const env = readingSetup({ smoothMotion: true });
     env.controller.wheel({ target: 'group:recommended', deltaY: 120 });
     assert.equal(env.messages.length, 2);
     env.messages.length = 0;
@@ -293,14 +428,42 @@ test('wheel input takes over a pending top command, and a later top command canc
   assert.deepEqual(env.messages.map(message => message.type), [PREFIX + 'navigate', PREFIX + 'scroll', PREFIX + 'scroll']);
   assert.deepEqual(env.messages.slice(1).map(message => message.deltaY), [20, 20]);
   assert.equal(env.views.at(-1).busy, false);
+  env.motion.matches = true;
   env.controller.wheel({ target: 'one', deltaY: 120 });
   env.controller.wheel({ target: 'one', deltaY: 80 });
   const top = env.controller.move({ target: 'one', mode: 'top' });
   env.clock.frame(16);
   await env.clock.advance(300); await top;
   assert.equal(env.messages.length, 5);
-  assert.equal(env.messages.at(-2).deltaY, 120, 'the immediate movement is retained, but the buffered 80px is cancelled');
+  assert.ok(env.messages.at(-2).deltaY > 0 && env.messages.at(-2).deltaY < 120, 'only the smooth scroll lead was sent');
   assert.equal(env.messages.at(-1).mode, 'top');
+  env.controller.dispose();
+});
+
+test('a same-origin top command cannot arrive after a subsequent direct wheel movement', async () => {
+  const env = readingSetup();
+  const frame = env.frames.get('one');
+  let top = 800;
+  const postMessage = frame.postMessage;
+  frame.postMessage = (data, origin) => {
+    if (data.type === PREFIX + 'navigate') env.clock.setTimeout(() => { top = 0; }, 10);
+    postMessage(data, origin);
+  };
+  frame.YomikuiHomeRefresh = {
+    navigateFrame(source, action) {
+      assert.equal(source, env.window);
+      assert.equal(action.mode, 'top');
+      top = 0;
+      return { status: 'moved' };
+    },
+    scrollFrame(source, { deltaY }) { top += deltaY; return true; },
+  };
+  const toTop = env.controller.move({ target: 'one', mode: 'top' });
+  env.controller.wheel({ target: 'one', deltaY: 120, smoothWheel: false });
+  await env.clock.advance(300);
+  await toTop;
+  assert.equal(top, 120);
+  assert.equal(env.messages.length, 0);
   env.controller.dispose();
 });
 
@@ -654,16 +817,16 @@ test('a dragged header stays in place when folding or status text changes the pa
 
 test('panel preferences persist locally in order and normalize invalid values', async () => {
   const env = setup();
-  assert.deepEqual(clone(await env.api.loadPreferences()), { x: null, y: null, hideEmpty: true, color: 'bluegray', transparency: 0, minimized: {} });
+  assert.deepEqual(clone(await env.api.loadPreferences()), { x: null, y: null, hideEmpty: true, smoothWheel: true, color: 'bluegray', transparency: 0, minimized: {} });
   env.saved.yomikui_floating_controls_v1 = { x: .3, y: .6, collapsed: true, mode: 'page' };
-  assert.deepEqual(clone(await env.api.loadPreferences()), { x: .3, y: .6, hideEmpty: true, color: 'bluegray', transparency: 0, minimized: {} }, 'older preferences retain the position and drop retired settings');
+  assert.deepEqual(clone(await env.api.loadPreferences()), { x: .3, y: .6, hideEmpty: true, smoothWheel: true, color: 'bluegray', transparency: 0, minimized: {} }, 'older preferences retain the position and use the default scroll setting');
   env.saved.yomikui_floating_controls_v1 = { x: .3, y: .6, mode: 'page', minimized: true };
   assert.deepEqual(clone(await env.api.loadPreferences()).minimized, { default: true }, 'legacy boolean minimized state migrates to default workspace');
-  const first = env.api.savePreferences({ x: -20, y: 3, collapsed: true, mode: 'page', hideEmpty: true, color: 'invalid', transparency: 110, minimized: { ws1: true, ws2: false, bad: 'ignore' } });
-  const last = env.api.savePreferences({ x: .4, y: .2, collapsed: false, mode: 'post', hideEmpty: true, color: 'lavender', transparency: 35, minimized: { ws1: false, ws3: true } });
+  const first = env.api.savePreferences({ x: -20, y: 3, collapsed: true, mode: 'page', hideEmpty: true, smoothWheel: 'false', color: 'invalid', transparency: 110, minimized: { ws1: true, ws2: false, bad: 'ignore' } });
+  const last = env.api.savePreferences({ x: .4, y: .2, collapsed: false, mode: 'post', hideEmpty: true, smoothWheel: false, color: 'lavender', transparency: 35, minimized: { ws1: false, ws3: true } });
   await Promise.all([first, last]);
-  assert.deepEqual(env.writes[0].yomikui_floating_controls_v1, { x: 0, y: 1, hideEmpty: true, color: 'bluegray', transparency: 80, minimized: { ws1: true, ws2: false } });
-  assert.deepEqual(clone(await env.api.loadPreferences()), { x: .4, y: .2, hideEmpty: true, color: 'lavender', transparency: 35, minimized: { ws1: false, ws3: true } });
+  assert.deepEqual(env.writes[0].yomikui_floating_controls_v1, { x: 0, y: 1, hideEmpty: true, smoothWheel: true, color: 'bluegray', transparency: 80, minimized: { ws1: true, ws2: false } });
+  assert.deepEqual(clone(await env.api.loadPreferences()), { x: .4, y: .2, hideEmpty: true, smoothWheel: false, color: 'lavender', transparency: 35, minimized: { ws1: false, ws3: true } });
   for (const transparency of [-20, NaN, Infinity, '60']) assert.equal(env.api.preferences({ transparency }).transparency, 0);
   for (const color of ['invalid', '__proto__', 'toString', '#123456', null]) assert.equal(env.api.preferences({ color }).color, 'bluegray');
 });

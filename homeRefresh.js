@@ -22,6 +22,7 @@
   const TAB_READY_TIMEOUT = 4000;
   const SCROLL_SETTLE_MS = 200;
   const SCROLL_TOP_TIMEOUT = 1200;
+  const WHEEL_MESSAGE_TTL_MS = 120;
   const NEW_POSTS_WAIT = 600;
   const UPDATE_TIMEOUT = 5000;
   const HOME_REQUEST_TIMEOUT = TAB_READY_TIMEOUT + 2 * (SCROLL_TOP_TIMEOUT + NEW_POSTS_WAIT + UPDATE_TIMEOUT) + 1000;
@@ -37,7 +38,7 @@
       ...TIMELINE_MUTATIONS.attributeFilter, 'aria-label', 'aria-disabled', 'disabled', 'aria-hidden', 'hidden', 'class', 'style',
     ],
   };
-  let frameWheel = null;
+  let directReading = null;
   const REASONS = {
     'not-home': '更新対象以外のページを表示中',
     following: '更新対象以外のタブを表示中',
@@ -133,13 +134,20 @@
     return document.querySelector('[data-testid="primaryColumn"]');
   }
 
-  function reloadTabMatches(kind, getSettings) {
-    if (homeKind(kind)) return readingKind(getSettings) === kind;
+  function selectedReloadTab() {
     const href = globalThis.YomikuiHomeScroll.selectedTimelineTab()?.getAttribute('href');
-    if (!href) return false;
+    if (href) {
+      try { return new URL(href, window.location.origin); } catch {}
+    }
+    return null;
+  }
+
+  function reloadTabMatches(kind, getSettings, tab) {
+    if (homeKind(kind)) return readingKind(getSettings) === kind;
+    if (tab === undefined) tab = selectedReloadTab();
+    if (!tab) return false;
     try {
       const current = new URL(currentPath(), window.location.origin);
-      const tab = new URL(href, window.location.origin);
       if (tab.origin !== current.origin || reloadKind(tab.pathname + tab.search) !== kind) return false;
       const path = current.pathname.replace(/\/$/, '');
       if (kind === 'explore' && path === '/explore') return true;
@@ -306,8 +314,10 @@
       }, TAB_READY_TIMEOUT, signal);
       if (!ready || ready.reason) return { status: 'skipped', reason: ready?.reason ?? 'unavailable' };
 
-      // The position preference belongs to recommendations, not Following.
-      const position = target === 'recommended' ? this.positions.begin(signal) : null;
+      const position = this.positions.begin(signal, {
+        mode: target === 'following' ? 'top' : undefined,
+        isCurrent: () => !guard() && (readingKind(this.getSettings) === target || null),
+      });
       let updated = false, method;
       try {
         for (let attempt = 0; attempt < 2; attempt++) {
@@ -325,7 +335,6 @@
         }
         const before = tweetSignature();
         method = banner ? 'new-posts' : 'tab';
-        this.positions.request(position, banner ? undefined : 2 * UPDATE_TIMEOUT + 1000);
         this.boundary?.set(this.boundary.snapshot(target));
         this.click(banner ?? selected, signal);
         const checkResult = () => {
@@ -348,13 +357,14 @@
         }
         // A click may return the same posts. Never equate no DOM change with
         // "no new posts", and never claim a successful fetch based on click alone.
-        updated = !!result?.changed;
+        if (result?.changed) {
+          this.positions.confirm(position);
+          updated = true;
+        }
         return { status: updated ? 'updated' : 'requested', method };
       } finally {
-        if (position) {
-          if (signal?.aborted || !method || reason) this.positions.cancel(position);
-          else if (!updated) this.positions.finish(position);
-        }
+        if (signal?.aborted || !method || reason) this.positions.cancel(position);
+        else if (!updated) this.positions.finish(position);
       }
     }
   }
@@ -369,6 +379,16 @@
     const navigated = new Map();
     let active = null;
     let context = null;
+    let scopePath = currentPath();
+    let wheelScope = crypto.randomUUID();
+    const currentWheelScope = () => {
+      const path = currentPath();
+      if (path !== scopePath) {
+        scopePath = path;
+        wheelScope = crypto.randomUUID();
+      }
+      return wheelScope;
+    };
     const bootstrapHash = window.location.hash || '';
     const send = (type, requestId, value = {}) => {
       const origin = options.getOrigin();
@@ -437,53 +457,91 @@
       catch { clearReload(); finish(job, { status: 'failed', reason: 'error' }); }
     };
     const resumeReload = async (job, receipt) => {
-      const result = await observeUntil(() => {
-        if (currentPath() !== receipt.path) return { reason: 'target-changed' };
+      const guard = () => {
+        if (currentPath() !== receipt.path) return 'target-changed';
         // Home may briefly show its default tab before the dashboard restores
         // the selected one. Confirm the requested tab and its content together.
-        const reason = !visible ? 'hidden' : unavailableReason(options.getSettings, homeKind(receipt.kind) ? undefined : receipt.kind);
-        if (reason) return { reason };
-        if (!reloadTabMatches(receipt.kind, options.getSettings)) return null;
-        const selector = receipt.kind === 'search'
-          ? '[data-testid="cellInnerDiv"] a[href], article[data-testid="tweet"], [data-testid="UserCell"], [data-testid="emptyState"]'
-          : homeKind(receipt.kind) ? 'article[data-testid="tweet"], [data-testid="emptyState"]'
-          : '[data-testid="cellInnerDiv"] a[href], [data-testid="trend"], article[data-testid="tweet"]';
-        const content = primaryColumn()?.querySelector(selector);
-        return content ? { ready: true } : null;
-      }, Math.max(1, RELOAD_TIMEOUT - (Date.now() - receipt.started)), job.abort.signal);
-      if (result?.reason) return { status: 'requested', method: 'reload', reason: result.reason };
-      if (!result) return { status: 'requested', method: 'reload' };
-      globalThis.YomikuiHomeScroll.scrollToTop(options.getScroller());
-      if (receipt.boundary?.kind === receipt.kind && receipt.boundary.path === receipt.path) boundary.set(receipt.boundary);
-      return { status: 'reloaded', method: 'reload' };
+        return !visible ? 'hidden' : unavailableReason(options.getSettings, homeKind(receipt.kind) ? undefined : receipt.kind);
+      };
+      let confirmed = false, exploreTabPath;
+      const position = refresher.positions.begin(job.abort.signal, {
+        mode: 'top',
+        isCurrent: () => {
+          if (guard()) return false;
+          if (homeKind(receipt.kind)) {
+            const kind = readingKind(options.getSettings);
+            return kind == null ? null : kind === receipt.kind;
+          }
+          const tab = selectedReloadTab();
+          if (!tab) return null;
+          if (exploreTabPath && tab.pathname.replace(/\/$/, '') !== exploreTabPath) return false;
+          return reloadTabMatches(receipt.kind, options.getSettings, tab);
+        },
+      });
+      try {
+        const result = await observeUntil(() => {
+          const reason = guard();
+          if (reason) return { reason };
+          const tab = homeKind(receipt.kind) ? undefined : selectedReloadTab();
+          if (!reloadTabMatches(receipt.kind, options.getSettings, tab)) return null;
+          const selector = receipt.kind === 'search'
+            ? '[data-testid="cellInnerDiv"] a[href], article[data-testid="tweet"], [data-testid="UserCell"], [data-testid="emptyState"]'
+            : homeKind(receipt.kind) ? 'article[data-testid="tweet"], [data-testid="emptyState"]'
+            : '[data-testid="cellInnerDiv"] a[href], [data-testid="trend"], article[data-testid="tweet"]';
+          const content = primaryColumn()?.querySelector(selector);
+          return content ? { tab } : null;
+        }, Math.max(1, RELOAD_TIMEOUT - (Date.now() - receipt.started)), job.abort.signal);
+        if (result?.reason) return { status: 'requested', method: 'reload', reason: result.reason };
+        if (!result) return { status: 'requested', method: 'reload' };
+        if (receipt.kind === 'explore') exploreTabPath = result.tab.pathname.replace(/\/$/, '');
+        refresher.positions.confirm(position);
+        if (receipt.boundary?.kind === receipt.kind && receipt.boundary.path === receipt.path) boundary.set(receipt.boundary);
+        confirmed = true;
+        return { status: 'reloaded', method: 'reload' };
+      } finally {
+        if (!confirmed) refresher.positions.cancel(position);
+      }
     };
     const validReading = data => globalThis.YomikuiHomeScroll.isReadingAction(data) &&
       (data.group === undefined || refreshable(data.group));
     const beforeReadingMove = () => refresher.positions.cancel();
+    const beforeWheelMove = scroller => {
+      beforeReadingMove();
+      options.cancelPendingScrollTop?.(scroller);
+      globalThis.YomikuiTweetRouting?.cancelInitialScroll?.();
+    };
     const applyReading = ({ mode, deltaY, deltaMode, group }) => {
       if (active) return { status: 'skipped', reason: 'busy' };
       if (!visible) return { status: 'skipped', reason: 'hidden' };
       try {
-        return globalThis.YomikuiHomeScroll.navigate({ ...options, mode, deltaY, deltaMode, group, beforeMove: beforeReadingMove });
+        return globalThis.YomikuiHomeScroll.navigate({
+          ...options, mode, deltaY, deltaMode, group, beforeMove: mode === 'wheel' ? beforeWheelMove : beforeReadingMove,
+        });
       } catch { return { status: 'failed', reason: 'error' }; }
     };
-    const receiveWheel = (source, data) => {
+    const receiveReading = (source, data, mode, scope) => {
       const origin = window.location.origin;
-      if (source !== window.parent || origin !== options.getOrigin() || !trustedOrigin(origin) || data?.columnId !== options.getColumnId()) return false;
-      if (data.mode === 'wheel' && validReading(data)) applyReading(data);
-      // The command was handled here even if a guard blocked movement.
-      return true;
+      if (source !== window.parent || origin !== options.getOrigin() || !trustedOrigin(origin) || data?.columnId !== options.getColumnId()) return null;
+      if (scope !== undefined && scope !== currentWheelScope()) return { status: 'skipped', reason: 'target-changed' };
+      if (data.mode !== mode || !validReading(data)) return { status: 'skipped', reason: 'unavailable' };
+      return applyReading(data);
     };
     const onMessage = event => {
       const data = event.data;
       if (event.source !== window.parent || event.origin !== options.getOrigin() || !trustedOrigin(event.origin) || !data) return;
-      if (data.type === 'yomikui-column-visibility') { visible = data.visible === true; context?.setVisible(visible); boundary.setVisible(visible); return; }
+      if (data.type === 'yomikui-column-visibility') {
+        visible = data.visible === true;
+        if (!visible) refresher.positions.cancel();
+        context?.setVisible(visible);
+        boundary.setVisible(visible);
+        return;
+      }
       if (data.columnId !== options.getColumnId()) return;
       if (data.type === DESCRIBE) {
         if (context) context.refresh(true);
         else context = new globalThis.YomikuiHomeScroll.ReadingContext({
           getSettings: options.getSettings, visible,
-          onChange: kind => send(CONTEXT, null, { kind: active?.resuming ? null : kind }),
+          onChange: kind => send(CONTEXT, null, { kind: active?.resuming ? null : kind, wheelScope: currentWheelScope() }),
         });
         return;
       }
@@ -493,6 +551,11 @@
       if (data.type === NAVIGATE || data.type === SCROLL) {
         const scrolling = data.type === SCROLL;
         if (scrolling !== (data.mode === 'wheel') || !validReading(data)) return;
+        if (scrolling) {
+          if (!Number.isFinite(data.sentAt) || data.wheelScope !== currentWheelScope()) return;
+          const age = Date.now() - data.sentAt;
+          if (age < 0 || age >= WHEEL_MESSAGE_TTL_MS) return;
+        }
         if (navigated.has(data.requestId)) { if (!scrolling) send(NAVIGATED, data.requestId, navigated.get(data.requestId)); return; }
         const result = applyReading(data);
         navigated.set(data.requestId, result);
@@ -531,7 +594,7 @@
     window.addEventListener('message', onMessage);
     window.addEventListener('pagehide', onPageHide);
     document.addEventListener('visibilitychange', onVisibility);
-    frameWheel = receiveWheel;
+    directReading = receiveReading;
     let receipt;
     try {
       const saved = window.sessionStorage.getItem(reloadKey);
@@ -547,7 +610,7 @@
       resumeReload(job, receipt).catch(failure).then(result => finish(job, result));
     }
     return { dispose() {
-      if (frameWheel === receiveWheel) frameWheel = null;
+      if (directReading === receiveReading) directReading = null;
       cancel();
       context?.dispose();
       boundary.dispose();
@@ -852,6 +915,7 @@
 
   globalThis.YomikuiHomeRefresh = Object.freeze({
     NativeRefresher, BatchRefresher, FloatingControl, installFrame, hasHighTweetLoad, summary,
-    scrollFrame: (source, data) => frameWheel?.(source, data) === true,
+    scrollFrame: (source, data, scope) => directReading?.(source, data, 'wheel', scope) != null,
+    navigateFrame: (source, data) => directReading?.(source, data, 'top') ?? null,
   });
 })();

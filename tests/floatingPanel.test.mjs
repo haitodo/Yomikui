@@ -11,7 +11,8 @@ const scroll = readFileSync(new URL('../homeScroll.js', import.meta.url), 'utf8'
 const key = 'yomikui_reading_targets_v1';
 function setup() {
   const clock = new Clock(), window = new Events();
-  const { document } = parseHTML('<html><body></body></html>');
+  const { document, window: dom } = parseHTML('<html><body></body></html>');
+  Object.assign(window, { innerWidth: 1000, innerHeight: 800 });
   const saved = {};
   const chrome = { storage: { local: {
     async get(key) { return { [key]: saved[key] }; }, async set(value) { Object.assign(saved, clone(value)); },
@@ -19,7 +20,7 @@ function setup() {
   const context = vm.createContext({ ...clock.globals(), document, window, chrome });
   vm.runInContext(scroll, context);
   vm.runInContext(source, context);
-  return { api: context.YomikuiFloatingControls, saved, clock };
+  return { api: context.YomikuiFloatingControls, saved, clock, document, dom };
 }
 
 function panel(env, options = {}) {
@@ -37,20 +38,20 @@ function panel(env, options = {}) {
   const states = [env.api.preferences({ hideEmpty, color, transparency, minimized: initialMinimized }),
     { workspaceId: selectedWorkspaceId, value: env.api.selectionPreferences({ selectionMode, single: target[0], multiple: target, multipleReady: true }), ready },
     new Set(visible), lastAction, settingsOpen, loaded];
-  let index, nodes, effects = [];
+  let index, nodes, effects = [], layoutEffects = [];
   const refs = [];
   let refIndex;
   const React = {
     useState() { const slot = index++; return [states[slot], value => { states[slot] = typeof value === 'function' ? value(states[slot]) : value; }]; },
     useRef(current) { const slot = refIndex++; return refs[slot] ??= { current }; },
-    useCallback: fn => fn, useEffect(fn) { effects.push(fn); }, useLayoutEffect() {},
+    useCallback: fn => fn, useEffect(fn) { effects.push(fn); }, useLayoutEffect(fn) { layoutEffects.push(fn); },
   };
   const element = (type, props) => ({ type, props });
   let currentOptions = { ...options };
   const render = (patch = {}) => {
     Object.assign(currentOptions, patch);
     const activeWorkspace = currentOptions.workspaceId ?? workspaceId;
-    index = 0; refIndex = 0; nodes = []; effects = [];
+    index = 0; refIndex = 0; nodes = []; effects = []; layoutEffects = [];
     const tree = env.api.Panel({ React, jsx: { jsx: element, jsxs: element }, columns, kinds,
       workspaceId: activeWorkspace,
       view: { phase, results, done: 0, total: results.length }, reading: { busy: reading, results: [], message: '' },
@@ -64,6 +65,7 @@ function panel(env, options = {}) {
   render();
   return { render, nodes: () => nodes, find: predicate => nodes.find(predicate), states,
     runEffects: () => effects.splice(0).map(effect => effect()),
+    runLayoutEffects: () => layoutEffects.splice(0).map(effect => effect()),
     byClass: name => nodes.find(node => node.props?.className === name),
     target: name => nodes.find(node => node.props?.['data-target'] === name),
     mode: mode => nodes.find(node => node.type === 'button' && node.props?.children === (mode === 'single' ? '切り替え' : '複数選択')),
@@ -123,6 +125,50 @@ test('the panel places only top and refresh under the targets and exposes the re
   ui.byClass('yf-settings-toggle').props.onClick(); ui.render();
   assert.equal(ui.byClass('yf-fields').props.hidden, false);
   assert.deepEqual(ui.nodes().filter(node => node.type === 'select').map(node => node.props['aria-label']), ['背景色']);
+});
+
+test('the panel settings toggle saves smooth scrolling and applies it to the next wheel event', async () => {
+  const env = setup(), actions = [];
+  let cancellations = 0;
+  const ui = panel(env, {
+    onWheel: action => { actions.push(clone(action)); return true; },
+    onCancelWheel: () => { cancellations++; },
+  });
+  const section = env.document.createElement('section');
+  Object.defineProperties(section, { offsetWidth: { value: 246 }, offsetHeight: { value: 140 } });
+  const handle = section.appendChild(env.document.createElement('button'));
+  env.document.body.appendChild(section);
+  const tree = ui.render();
+  tree.props.ref.current = section;
+  ui.byClass('yf-handle').props.ref.current = handle;
+  const [unmount] = ui.runLayoutEffects();
+  const wheel = () => {
+    const event = new env.dom.Event('wheel', { bubbles: true, cancelable: true });
+    Object.assign(event, { deltaY: 120, deltaMode: 0 });
+    section.dispatchEvent(event);
+    assert.equal(event.defaultPrevented, true);
+  };
+
+  ui.byClass('yf-settings-toggle').props.onClick(); ui.render();
+  const control = () => ui.byClass('yf-fields').props.children
+    .find(node => node.props.htmlFor === 'yomikui-panel-smooth-wheel').props.children[0].props;
+  assert.equal(control().type, 'checkbox');
+  assert.equal(control().checked, true);
+  wheel();
+  control().onChange({ currentTarget: { checked: false } });
+  assert.equal(cancellations, 1);
+  wheel();
+  ui.render();
+  assert.equal(control().checked, false);
+  await settle();
+  assert.equal((await env.api.loadPreferences()).smoothWheel, false);
+  control().onChange({ currentTarget: { checked: true } });
+  assert.equal(cancellations, 2);
+  wheel();
+  assert.deepEqual(actions, [true, false, true].map(smoothWheel => ({ target: ['recommended'], deltaY: 120, deltaMode: 0, smoothWheel })));
+  await settle();
+  assert.equal((await env.api.loadPreferences()).smoothWheel, true);
+  unmount();
 });
 
 test('zero-column groups can be hidden without clearing selection; restoring another workspace disables actions', async () => {
@@ -448,11 +494,15 @@ test('panel styles keep compact spacing, light-theme elevation, and active setti
   assert.equal(context.YomikuiFloatingControls.installStyles(), true);
   const css = document.getElementById('yomikui-styles').textContent;
   assert.match(css, /#yomikui-root \.yomikui-floating-panel\{position:fixed;[^}]*width:246px/);
+  assert.doesNotMatch(css.match(/#yomikui-root \.yomikui-floating-panel\{[^}]+\}/)[0], /backdrop-filter/);
+  assert.match(css, /#yomikui-root \.yomikui-floating-panel\[data-translucent\]\{[^}]*backdrop-filter:blur\(/);
   assert.match(css, /\.yf-actions button\{min-height:29px/);
   assert.match(css, /\.yf-target\{[^}]*min-height:26px/);
   assert.match(css, /#yomikui-root\[data-theme="light"\] \.yomikui-floating-panel\{/);
   assert.doesNotMatch(css, /#yomikui-root\[data-theme="light"\] #yomikui-root/);
   const ui = panel(env);
+  assert.equal(ui.render().props['data-translucent'], undefined);
+  assert.equal(panel(env, { transparency: 35 }).render().props['data-translucent'], true);
   const targetChildren = ui.target('recommended').props.children;
   assert.equal(targetChildren[0].props.className, 'yf-mark');
   assert.equal(targetChildren[1].props.className, 'yf-target-label');
